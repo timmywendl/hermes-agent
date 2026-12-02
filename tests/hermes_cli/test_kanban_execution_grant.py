@@ -227,6 +227,20 @@ def test_grant_rejects_windows_absolute_source_path(grant_board):
                 )
 
 
+def test_grant_rejects_non_list_source_paths(grant_board):
+    with kbc.connect_closing() as conn:
+        with pytest.raises(keg.TaskExecutionGrantError, match="must be a list"):
+            keg.build_task_execution_grant(
+                conn,
+                task_id=grant_board["task_id"],
+                grant_id="stage-b-fixture-grant-0001",
+                issued_at=1,
+                expires_at=2,
+                phases=_phases(),
+                allowed_source_paths="src/fixture.py",
+            )
+
+
 def test_grant_rejects_nonpersistent_board_identity():
     conn = sqlite3.connect(":memory:")
     try:
@@ -1046,39 +1060,37 @@ def test_orphaned_grant_run_writes_terminal_receipt(grant_board):
         assert keg.active_task_execution_grant(conn) is None
 
 
-def test_exact_grant_dispatch_runs_failure_sweep_before_any_spawn(
+def test_exact_grant_dispatch_never_runs_board_wide_reclaim_or_mutates_sibling(
     grant_board,
     monkeypatch,
 ):
     monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: lambda _name: True)
     with kbc.connect_closing() as conn:
-        _grant, ref = _issue(conn, grant_board)
-        task, receipt = keg.consume_task_execution_grant(
+        sibling = kb.create_task(
             conn,
-            ref,
-            task_id=grant_board["task_id"],
+            title="unrelated ready sibling",
+            initial_status="blocked",
+            assignee="sibling-fixture",
         )
         with kb.write_txn(conn):
-            conn.execute(
-                "UPDATE tasks SET claim_lock = NULL, claim_expires = NULL WHERE id = ?",
-                (task.id,),
-            )
+            conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (sibling,))
+        _grant, ref = _issue(conn, grant_board)
+        monkeypatch.setattr(
+            kbd,
+            "_run_reclaim_phase",
+            lambda *_args, **_kwargs: pytest.fail("Grant dispatch ran a board-wide sweep"),
+        )
 
         result = kbd.dispatch_once(
             conn,
-            target_task_id=task.id,
+            target_task_id=grant_board["task_id"],
             execution_grant=ref,
-            spawn_fn=lambda *_args, **_kwargs: pytest.fail(
-                "terminal Grant spawned after failure sweep"
-            ),
+            spawn_fn=lambda *_args, **_kwargs: None,
         )
-        assert result.reconciled_orphans == [task.id]
-        terminal = conn.execute(
-            "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
-            (task.id, keg.TERMINAL_EVENT),
-        ).fetchone()
-        assert json.loads(terminal["payload"])["run_id"] == receipt["run_id"]
-        assert keg.active_task_execution_grant(conn) is None
+        assert [item[0] for item in result.spawned] == [grant_board["task_id"]]
+        sibling_row = kb.get_task(conn, sibling)
+        assert sibling_row.status == "ready"
+        assert sibling_row.current_run_id is None
 
 
 def test_failure_settlement_survives_live_task_identity_drift(grant_board):
@@ -1606,6 +1618,7 @@ def test_owner_policy_binds_grant_source_and_profile_identity(grant_board, monke
     from gateway.session_kanban import build_kanban_policy, check_board_execution
     from hermes_state import SessionDB
     from hermes_state_local import POLICY_PREFIX
+    from hermes_state_runtime import RuntimeStoreError
 
     profile_home = grant_board["tmp"] / "profiles" / "developer-fixture"
     profile_home.mkdir(parents=True)
@@ -1664,6 +1677,26 @@ def test_owner_policy_binds_grant_source_and_profile_identity(grant_board, monke
     assert "TaskExecutionGrantV1 source boundary" in context["context"]
     assert "`src/fixture.py`" in context["context"]
     assert "exact independent Reviewer is `reviewer-fixture`" in context["context"]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            keg,
+            "validate_run_receipt",
+            lambda *_args, **_kwargs: (_grant, _grant["phases"][0]),
+        )
+        with pytest.raises(RuntimeStoreError, match="invalid_kanban_claim"):
+            build_kanban_policy(
+                connection,
+                params | {"execution_grant": receipt | {"task_id": "t_other"}},
+                {
+                    "model": {
+                        "default": "fixture-developer",
+                        "provider": "fixture-provider",
+                    },
+                    "platform_toolsets": {"cli": ["terminal", "file"]},
+                    "agent": {"coding_context": "focus"},
+                },
+            )
 
     session_id = "grant-owner-session"
     with closing(SessionDB(grant_board["tmp"] / "owner-state.db")) as owner_db:

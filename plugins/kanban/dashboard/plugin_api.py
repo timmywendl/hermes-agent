@@ -614,10 +614,10 @@ _STATUS_HANDLERS: dict[str, Any] = {
 def _apply_status(conn, task_id: str, s: str, p, unknown_detail: str) -> bool:
     """Dispatch a status verb; raises ``_StatusRejected`` (user-facing message)
     for ``running`` or an unknown status (``unknown_detail``)."""
-    if s in {"ready", "review", "running"}:
-        _require_board_execution_enabled("dashboard status transition")
     if s == "running":
         raise _StatusRejected(_RUNNING_DIRECT_MSG)
+    if s in {"ready", "review"}:
+        _require_board_execution_enabled("dashboard status transition")
     handler = _STATUS_HANDLERS.get(s)
     if handler is None:
         raise _StatusRejected(unknown_detail)

@@ -131,3 +131,13 @@ def test_board_permission_refusal_is_an_explicit_http_conflict(client, monkeypat
     )
     assert response.status_code == 409
     assert "execution paused" in response.json()["detail"]
+
+
+def test_direct_running_refusal_precedes_board_pause(kanban_home, monkeypatch):
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    module = _load_plugin_module()
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", False)
+    with kbc.connect_closing() as conn:
+        with pytest.raises(module._StatusRejected, match="Cannot set status"):
+            module._apply_status(conn, "t_absent", "running", None, "unknown")

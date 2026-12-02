@@ -26,6 +26,12 @@ W = kw.DEFAULT_WORKFLOW
 _KNOWN_REDIRECTS = {("review", "todo"): "ready"}
 
 
+@pytest.fixture(autouse=True)
+def _legacy_board_execution_enabled(monkeypatch):
+    """The manual workflow matrix is the explicitly enabled legacy contract."""
+    monkeypatch.setattr("hermes_cli.kanban_db_dispatch.BOARD_EXECUTION_ENABLED", True)
+
+
 def _load_plugin_router():
     plugin_file = Path(__file__).resolve().parents[2] / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
     spec = importlib.util.spec_from_file_location("hermes_dashboard_plugin_kanban_workflow_test", plugin_file)

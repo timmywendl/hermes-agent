@@ -57,6 +57,18 @@ def _kanban_request_id(params):
     )
 
 
+def _execution_receipt_matches_claim(receipt, claim):
+    return isinstance(receipt, dict) and all(
+        receipt.get(key) == claim.get(key)
+        for key in ("task_id", "run_id", "claim_lock")
+    )
+
+
+def _require_execution_receipt_matches_claim(receipt, claim, reason):
+    if not _execution_receipt_matches_claim(receipt, claim):
+        raise RuntimeStoreError(reason)
+
+
 def _grant_context(policy):
     try:
         context = json.loads(policy.kanban_json or "{}")
@@ -251,6 +263,11 @@ def build_kanban_policy(connection, params, config):
                 if execution_grant is None:
                     require_board_execution_enabled()
                 execution_contract, _phase = keg.validate_run_receipt(conn, execution_grant)
+                _require_execution_receipt_matches_claim(
+                    execution_grant,
+                    params,
+                    "invalid_kanban_claim",
+                )
             elif execution_grant is not None:
                 raise RuntimeStoreError("invalid_kanban_claim")
             if Path(resolve_profile_env(task.assignee)).resolve() != Path(authority.profile_id).resolve():
@@ -530,6 +547,11 @@ def bind_worker_context(frame):
                 from hermes_cli import kanban_execution_grant as keg
 
                 grant, _phase = keg.validate_run_receipt(conn, execution_grant)
+                _require_execution_receipt_matches_claim(
+                    execution_grant,
+                    context,
+                    "unknown_execution",
+                )
                 if context.get("execution_allowed_source_paths") != grant["allowed_source_paths"]:
                     raise RuntimeStoreError("unknown_execution")
             else:

@@ -138,13 +138,14 @@ def dispatch_granted_target(
     max_in_progress: Optional[int],
     max_in_progress_per_profile: Optional[int],
 ):
-    """Sweep and launch one exact Grant phase under the dispatcher lock.
+    """Launch one exact Grant phase under the dispatcher lock.
 
     The global dispatcher is deliberately paused while a Grant is active, so
-    this exact-target path must also own the existing failure/reap phase.  It
-    never promotes or spawns siblings: ``recompute_ready`` is Grant-frozen and
-    only the exact target is consumed below.  The Human-bound reviewer phase
-    deliberately supersedes the ordinary board-wide ``review_dispatch`` knob.
+    this exact-target path never runs the board-wide reclaim/promote sweep.
+    Exact-run lifecycle hooks terminalize failures; a crash-window with
+    uncertain custody stays fail-closed until expiry rather than mutating a
+    sibling.  The Human-bound reviewer phase deliberately supersedes the
+    ordinary board-wide ``review_dispatch`` knob.
     """
     from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli import kanban_db_dispatch_spawn as kbds
@@ -155,17 +156,6 @@ def dispatch_granted_target(
         raise TaskExecutionGrantError("target dispatch differs from the Grant Task")
     if grant["board"] != _main_db_identity(conn):
         raise TaskExecutionGrantError("Grant Board identity drifted")
-    kbd._run_reclaim_phase(
-        conn,
-        result,
-        stale_timeout_seconds=stale_timeout_seconds,
-        failure_limit=failure_limit,
-        reconcile_orphans=reconcile_orphans,
-        board=board,
-    )
-    # A failure sweep terminalizes the exact Grant in the same durable
-    # lifecycle transaction.  Return that evidence instead of trying to
-    # consume another phase from a terminal campaign.
     if _terminal_exists(conn, execution_grant):
         return result
     if settle_expired_task_execution_grant(conn, execution_grant, task_id=task_id):
@@ -430,6 +420,8 @@ def build_task_execution_grant(
     issued_at: Optional[int] = None,
 ) -> dict[str, Any]:
     """Build, but do not issue, a Grant from the Board's current exact identity."""
+    if not isinstance(allowed_source_paths, list):
+        raise TaskExecutionGrantError("Grant allowed source paths must be a list")
     task, _identity = _task_identity(conn, task_id)
     phase_rows = [dict(phase) for phase in phases]
     for phase in phase_rows:

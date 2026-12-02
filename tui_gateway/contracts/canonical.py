@@ -386,6 +386,7 @@ class KanbanRunParams(Params):
     run_id: int
     claim_lock: str
     db: str | None = None
+    execution_grant: dict[str, JsonValue] | None = None
 
 
 class KanbanRunResult(Result):

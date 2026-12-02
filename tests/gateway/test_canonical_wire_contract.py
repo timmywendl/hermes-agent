@@ -57,6 +57,55 @@ async def test_declared_params_gate_canonical_verbs_before_their_handlers(owner)
 
 
 @pytest.mark.asyncio
+async def test_kanban_run_contract_accepts_exact_execution_grant(owner, monkeypatch):
+    connection, _db = owner
+    receipt = {
+        'grant_id': 'stage-b-fixture-grant-0001',
+        'digest': 'a' * 64,
+        'task_id': 't_fixture',
+        'phase_index': 0,
+        'phase_name': 'developer',
+        'run_id': 7,
+        'claim_lock': 'grant:fixture',
+        'consumed_at': 1,
+    }
+    params = {
+        'board': 'default',
+        'task_id': 't_fixture',
+        'run_id': 7,
+        'claim_lock': 'grant:fixture',
+        'db': '/fixture/kanban.db',
+        'execution_grant': receipt,
+    }
+    captured = {}
+
+    async def fake_run_task(_connection, actual):
+        captured.update(actual)
+        return {
+            'session_id': 's',
+            'receipt': {
+                'admission_id': 'a',
+                'ref': {'profile_id': 'owned', 'session_id': 's'},
+                'sequence': 1,
+                'status': 'queued',
+                'outcome': None,
+                'authority_epoch': connection.authority.epoch,
+                'execution_generation': None,
+            },
+        }
+
+    monkeypatch.setattr('gateway.session_kanban.run_task', fake_run_task)
+    response = await connection.dispatch({
+        'id': 3,
+        'method': 'kanban.run',
+        'params': params,
+    })
+    assert 'error' not in response
+    assert captured == params
+    CANONICAL_METHODS['kanban.run'].result.model_validate(response['result'])
+
+
+@pytest.mark.asyncio
 async def test_finish_projection_is_authorized_and_requires_explicit_receipt(owner, monkeypatch):
     from hermes_state_runtime import admit_session_input, claim_session_input, mutate_worker_execution, register_worker_execution
 

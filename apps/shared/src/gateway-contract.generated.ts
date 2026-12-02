@@ -4736,6 +4736,7 @@ export interface KanbanRunParams {
   run_id: number
   claim_lock: string
   db?: string | null
+  execution_grant?: Record<string, unknown> | null
 }
 export interface KanbanRunResult {
   session_id: string

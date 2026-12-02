@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import sqlite3
 import time
@@ -88,6 +88,9 @@ _TASK_IDENTITY_COLUMNS = (
     "idempotency_key",
     "max_retries",
     "completion_contract",
+    "skills",
+    "goal_mode",
+    "goal_max_turns",
 )
 
 
@@ -295,7 +298,11 @@ def _validate_allowed_paths(paths: Any) -> None:
     for raw in paths:
         if not isinstance(raw, str) or not raw or raw.startswith(("/", "~")):
             raise TaskExecutionGrantError("Grant source paths must be nonempty repository-relative paths")
-        parts = Path(raw).parts
+        posix = PurePosixPath(raw)
+        windows = PureWindowsPath(raw)
+        if posix.is_absolute() or windows.is_absolute() or windows.drive:
+            raise TaskExecutionGrantError("Grant source paths must be repository-relative")
+        parts = (*posix.parts, *windows.parts)
         if not parts or any(part in ("", ".", "..") for part in parts):
             raise TaskExecutionGrantError("Grant source paths cannot traverse the workspace")
 
@@ -583,6 +590,50 @@ def peek_next_phase(
     return grant, grant["phases"][len(receipts)]
 
 
+def _phase_is_clear(
+    conn: sqlite3.Connection,
+    task_id: str,
+    phase_index: int,
+    receipts: list[dict[str, Any]],
+) -> bool:
+    """Require the exact prior phase to be closed and its process proven gone."""
+    from hermes_cli import kanban_db as kb
+
+    if phase_index == 0:
+        return kb._strict_dispatch_clear(conn, task_id)
+    rows = conn.execute(
+        "SELECT id, outcome, ended_at, worker_pid, worker_started_at "
+        "FROM task_runs WHERE task_id = ? ORDER BY id",
+        (task_id,),
+    ).fetchall()
+    if len(rows) != phase_index:
+        return False
+    previous = rows[-1]
+    receipt = receipts[-1]
+    if (
+        previous["id"] != receipt["run_id"]
+        or previous["outcome"] != "review_requested"
+        or previous["ended_at"] is None
+    ):
+        return False
+    pid = previous["worker_pid"]
+    if pid is None:
+        return True
+    fingerprint = previous["worker_started_at"]
+    if fingerprint is None:
+        return False
+    from hermes_cli.kanban_db_dispatch import _worker_alive
+
+    if _worker_alive(int(pid), fingerprint):
+        return False
+    cleared = conn.execute(
+        "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
+        "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?",
+        (previous["id"], int(pid), fingerprint),
+    )
+    return cleared.rowcount == 1
+
+
 def consume_task_execution_grant(
     conn: sqlite3.Connection,
     ref: dict[str, str],
@@ -615,7 +666,12 @@ def consume_task_execution_grant(
         task = kb.get_task(conn, task_id)
         if task is None or task.status != phase["lane"] or task.claim_lock is not None:
             raise TaskExecutionGrantError("Task lane or claim changed before Grant consumption")
-        if not kb._parents_satisfied(conn, task_id) or not kb._strict_dispatch_clear(conn, task_id):
+        if not kb._parents_satisfied(conn, task_id) or not _phase_is_clear(
+            conn,
+            task_id,
+            phase_index,
+            receipts,
+        ):
             raise TaskExecutionGrantError("Task is not clear for the exact Grant Run")
         if phase_index == 0:
             if task.assignee is not None:
@@ -645,7 +701,10 @@ def consume_task_execution_grant(
                 task_id,
             ),
         )
-        lock = f"grant:{ref['grant_id']}:{phase_index}:{os.getpid()}"
+        lock = (
+            f"{kb._claimer_id()}:grant:"
+            f"{ref['grant_id']}:{phase_index}:{os.getpid()}"
+        )
         ttl = kb._resolve_claim_ttl_seconds(ttl_seconds)
         expires = now + min(ttl, phase["max_runtime_seconds"])
         run_id = kb._claim_and_open_run(
@@ -848,3 +907,22 @@ def mark_terminal(
         },
         run_id=receipt["run_id"],
     )
+
+
+def mark_terminal_for_run(
+    conn: sqlite3.Connection,
+    task_id: str,
+    run_id: Optional[int],
+    *,
+    outcome: str,
+    detail: Optional[str] = None,
+) -> bool:
+    """Terminalize a consumed Grant when an existing failure path closes its Run."""
+    if run_id is None:
+        return False
+    receipt = run_receipt_for_task(conn, task_id, run_id)
+    if receipt is None:
+        return False
+    validate_run_receipt(conn, receipt, require_current=False)
+    mark_terminal(conn, receipt, outcome=outcome, detail=detail)
+    return True

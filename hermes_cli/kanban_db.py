@@ -1751,6 +1751,11 @@ def _append_event(
     )
 
 
+_GRANT_FAILURE_OUTCOMES = frozenset(
+    {"crashed", "rate_limited", "reclaimed", "stale", "timed_out"}
+)
+
+
 def _end_run(
     conn: sqlite3.Connection, task_id: str, *, outcome: str, summary: Optional[str] = None,
     error: Optional[str] = None, metadata: Optional[dict] = None, status: Optional[str] = None,
@@ -1783,6 +1788,10 @@ def _end_run(
         (status or outcome, outcome, summary, error, _json_or_null(preserve_workspace_binding(conn, run_id, metadata)), now, run_id),
     )
     conn.execute("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,))
+    if outcome in _GRANT_FAILURE_OUTCOMES:
+        _keg.mark_terminal_for_run(
+            conn, task_id, run_id, outcome=outcome, detail=error or summary,
+        )
     return run_id
 
 
@@ -2403,9 +2412,12 @@ def reclaim_task(
 ) -> bool:
     """Operator reclaim regardless of TTL: release the claim, restore the source
     phase, reset the failure counter. False when not running."""
-    row = conn.execute(
-        "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,),
-    ).fetchone()
+    with write_txn(conn):
+        _keg.assert_no_grant_sibling_mutation(conn, task_id, "reclaim_task")
+        row = conn.execute(
+            "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
     if not row:
         return False
     if row["status"] != "running" and row["claim_lock"] is None:
@@ -2415,6 +2427,7 @@ def reclaim_task(
     termination = _terminate_reclaimed_worker(
         row["worker_pid"], prev_lock, signal_fn=signal_fn, started_at=row["worker_started_at"])
     with write_txn(conn):
+        _keg.assert_no_grant_sibling_mutation(conn, task_id, "reclaim_task")
         retry_status = _retry_status_for_run(conn, task_id)
         cur = conn.execute(
             "UPDATE tasks SET status = ?, claim_lock = NULL, "
@@ -3565,6 +3578,7 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
     not a block; only :func:`complete_task` clears them)."""
     now = int(time.time())
     with write_txn(conn):
+        _keg.assert_no_grant_sibling_mutation(conn, task_id, "reopen_review_task")
         _reclaim_dangling_run(
             conn, task_id, statuses=("review",), now=now,
             note="invariant recovery on review reopen",
@@ -3618,6 +3632,11 @@ def invalidate_descendants_for_parent_reopen(
     invalidated: list[dict[str, Any]] = []
     terminations: list[tuple[Optional[int], Optional[str], Optional[int]]] = []
     with write_txn(conn, allow_nested=True):
+        _keg.assert_no_grant_sibling_mutation(
+            conn,
+            task_id,
+            "invalidate_descendants_for_parent_reopen",
+        )
         rows = conn.execute(
             """
             WITH RECURSIVE descendants(id) AS (
@@ -3761,6 +3780,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
     the ``archived`` event stays atomic with the status flip.
     """
     with write_txn(conn):
+        _keg.assert_no_grant_sibling_mutation(conn, task_id, "archive_task")
         row = conn.execute(
             "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
             (task_id,),
@@ -3804,6 +3824,7 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """Hard-delete an ARCHIVED task (+ related rows); anything else must be
     archived first so data loss takes two deliberate actions."""
     with write_txn(conn):
+        _keg.assert_no_grant_sibling_mutation(conn, task_id, "delete_archived_task")
         if _task_status(conn, task_id) != "archived":
             return False
         _delete_task_relations(conn, task_id)
@@ -3814,6 +3835,7 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
 def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """Hard-delete a task and its related rows in one txn; False when not found."""
     with write_txn(conn):
+        _keg.assert_no_grant_sibling_mutation(conn, task_id, "delete_task")
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         if cur.rowcount != 1:
             return False
@@ -3829,6 +3851,7 @@ def schedule_task(
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable)
     until ``unblock_task`` re-gates it."""
     with write_txn(conn):
+        _keg.assert_no_grant_sibling_mutation(conn, task_id, "schedule_task")
         params: list[Any] = [task_id]
         sql = """
             UPDATE tasks

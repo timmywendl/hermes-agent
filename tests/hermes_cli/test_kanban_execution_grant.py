@@ -184,6 +184,20 @@ def test_exact_grant_dispatch_consumes_once_and_binds_workspace(grant_board, mon
         ).fetchone()[0] == 1
 
 
+def test_grant_rejects_windows_absolute_source_path(grant_board):
+    with kbc.connect_closing() as conn:
+        with pytest.raises(keg.TaskExecutionGrantError, match="repository-relative"):
+            keg.build_task_execution_grant(
+                conn,
+                task_id=grant_board["task_id"],
+                grant_id="stage-b-fixture-grant-0001",
+                issued_at=1,
+                expires_at=2,
+                phases=_phases(),
+                allowed_source_paths=[r"C:\fixture\escape.py"],
+            )
+
+
 def test_two_connections_cannot_double_consume_one_phase(grant_board):
     with kbc.connect_closing() as conn:
         _grant, ref = _issue(conn, grant_board)
@@ -368,7 +382,10 @@ def test_dependency_and_run_identity_drift_fail_closed(grant_board):
                 "UPDATE tasks SET provider_override = 'drifted-provider' WHERE id = ?",
                 (task.id,),
             )
-        with pytest.raises(keg.TaskExecutionGrantError, match="current exact claim"):
+        with pytest.raises(
+            keg.TaskExecutionGrantError,
+            match="identity drifted|current exact claim",
+        ):
             keg.validate_run_receipt(conn, receipt)
 
 
@@ -481,19 +498,164 @@ def test_grant_orders_developer_review_and_terminal_completion(grant_board):
         ).fetchone()[0] == 4
 
 
+def test_reviewer_waits_for_exact_developer_process_retirement(grant_board, monkeypatch):
+    monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: lambda _name: True)
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: "normal")
+    monkeypatch.setattr(kbd, "_process_fingerprint", lambda _pid: "fixture-fingerprint")
+    monkeypatch.setattr(kbd, "_worker_alive", lambda _pid, _fingerprint: True)
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        developer = kbd.dispatch_once(
+            conn,
+            target_task_id=grant_board["task_id"],
+            execution_grant=ref,
+            spawn_fn=lambda _task, _workspace: 424242,
+        )
+        assert developer.spawned
+        task = kb.get_task(conn, grant_board["task_id"])
+        developer_run_id = task.current_run_id
+        assert kb.request_review(
+            conn,
+            task.id,
+            reviewer="reviewer-fixture",
+            summary="fixture candidate",
+            expected_run_id=task.current_run_id,
+            expected_claim_lock=task.claim_lock,
+        )
+        with pytest.raises(keg.TaskExecutionGrantError, match="not clear"):
+            kbd.dispatch_once(
+                conn,
+                target_task_id=grant_board["task_id"],
+                execution_grant=ref,
+                spawn_fn=lambda *_args: pytest.fail("Reviewer spawned beside Developer"),
+            )
+        assert conn.execute(
+            "SELECT worker_pid FROM task_runs WHERE id = ?",
+            (developer_run_id,),
+        ).fetchone()[0] == 424242
+
+        monkeypatch.setattr(kbd, "_worker_alive", lambda _pid, _fingerprint: False)
+        reviewer = kbd.dispatch_once(
+            conn,
+            target_task_id=grant_board["task_id"],
+            execution_grant=ref,
+            spawn_fn=lambda _task, _workspace: None,
+        )
+        assert reviewer.spawned
+        cleared = conn.execute(
+            "SELECT worker_pid, worker_started_at FROM task_runs WHERE id = ?",
+            (developer_run_id,),
+        ).fetchone()
+        assert tuple(cleared) == (None, None)
+
+
+def test_orphaned_grant_run_writes_terminal_receipt(grant_board):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET claim_lock = NULL, claim_expires = NULL WHERE id = ?",
+                (task.id,),
+            )
+        assert kbd.reconcile_orphaned_running(conn) == [task.id]
+        terminal = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
+            (task.id, keg.TERMINAL_EVENT),
+        ).fetchone()
+        assert terminal is not None
+        assert json.loads(terminal["payload"])["run_id"] == receipt["run_id"]
+        assert keg.active_task_execution_grant(conn) is None
+
+
+@pytest.mark.parametrize("failure", ["timed_out", "stale", "crashed", "claim_expired"])
+def test_grant_run_failure_sweeps_write_terminal_receipt(
+    grant_board,
+    monkeypatch,
+    failure,
+):
+    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        assert task.claim_lock.startswith(kb._host_prefix())
+        old = int(time.time()) - 10_000
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET worker_pid = ?, worker_started_at = ?, "
+                "started_at = ?, last_heartbeat_at = NULL WHERE id = ?",
+                (424242, "fixture-fingerprint", old, task.id),
+            )
+            conn.execute(
+                "UPDATE task_runs SET worker_pid = ?, worker_started_at = ?, "
+                "started_at = ? WHERE id = ?",
+                (424242, "fixture-fingerprint", old, receipt["run_id"]),
+            )
+
+        if failure == "timed_out":
+            assert kbd.enforce_max_runtime(
+                conn,
+                signal_fn=lambda *_args: None,
+            ) == [task.id]
+        elif failure == "stale":
+            assert kbd.detect_stale_running(
+                conn,
+                stale_timeout_seconds=1,
+                signal_fn=lambda *_args: None,
+            ) == [task.id]
+        else:
+            if failure == "crashed":
+                assert kbd.detect_crashed_workers(conn) == [task.id]
+            else:
+                with kb.write_txn(conn):
+                    conn.execute(
+                        "UPDATE tasks SET claim_expires = ? WHERE id = ?",
+                        (old, task.id),
+                    )
+                assert kb.release_stale_claims(
+                    conn,
+                    signal_fn=lambda *_args: None,
+                ) == 1
+
+        terminal = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
+            (task.id, keg.TERMINAL_EVENT),
+        ).fetchone()
+        assert terminal is not None
+        payload = json.loads(terminal["payload"])
+        assert payload["run_id"] == receipt["run_id"]
+        assert payload["outcome"] == (
+            "reclaimed" if failure == "claim_expired" else failure
+        )
+        assert keg.active_task_execution_grant(conn) is None
+
+
 @pytest.mark.parametrize(
-    ("column", "value"),
+    ("column", "value", "error"),
     [
-        ("model_override", "drifted-model"),
-        ("provider_override", "drifted-provider"),
-        ("reasoning_effort", "low"),
-        ("max_runtime_seconds", 999),
+        ("model_override", "drifted-model", "current exact claim"),
+        ("provider_override", "drifted-provider", "current exact claim"),
+        ("reasoning_effort", "low", "current exact claim"),
+        ("max_runtime_seconds", 999, "current exact claim"),
+        ("skills", json.dumps(["unexpected-skill"]), "Task identity drifted"),
+        ("goal_mode", 1, "Task identity drifted"),
+        ("goal_max_turns", 99, "Task identity drifted"),
     ],
 )
 def test_live_run_model_provider_and_runtime_drift_fail_closed(
     grant_board,
     column,
     value,
+    error,
 ):
     with kbc.connect_closing() as conn:
         _grant, ref = _issue(conn, grant_board)
@@ -507,7 +669,7 @@ def test_live_run_model_provider_and_runtime_drift_fail_closed(
                 f"UPDATE tasks SET {column} = ? WHERE id = ?",
                 (value, task.id),
             )
-        with pytest.raises(keg.TaskExecutionGrantError, match="current exact claim"):
+        with pytest.raises(keg.TaskExecutionGrantError, match=error):
             keg.validate_run_receipt(conn, receipt)
 
 
@@ -519,6 +681,21 @@ def test_d_closed_direct_and_sibling_mutations_never_consume_grant(grant_board):
             body="{}",
             initial_status="blocked",
         )
+        archived_sibling = kb.create_task(
+            conn,
+            title="archived sibling",
+            body="{}",
+            initial_status="blocked",
+        )
+        review_sibling = kb.create_task(
+            conn,
+            title="review sibling",
+            body="{}",
+            initial_status="blocked",
+        )
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (archived_sibling,))
+            conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (review_sibling,))
         _grant, _ref = _issue(conn, grant_board)
         with pytest.raises(PermissionError, match="sibling mutation"):
             kb.assign_task(conn, sibling, "other")
@@ -539,6 +716,24 @@ def test_d_closed_direct_and_sibling_mutations_never_consume_grant(grant_board):
             kb.unblock_task(conn, grant_board["task_id"])
         with pytest.raises(PermissionError, match="target mutation"):
             kb.promote_task(conn, grant_board["task_id"], actor="fixture")
+        with pytest.raises(PermissionError, match="target mutation"):
+            kb.reclaim_task(conn, grant_board["task_id"])
+        with pytest.raises(PermissionError, match="sibling mutation"):
+            kb.schedule_task(conn, sibling)
+        with pytest.raises(PermissionError, match="sibling mutation"):
+            kb.archive_task(conn, sibling)
+        with pytest.raises(PermissionError, match="sibling mutation"):
+            kb.delete_archived_task(conn, archived_sibling)
+        with pytest.raises(PermissionError, match="sibling mutation"):
+            kb.delete_task(conn, sibling)
+        with pytest.raises(PermissionError, match="sibling mutation"):
+            kb.reopen_review_task(conn, review_sibling)
+        with pytest.raises(PermissionError, match="sibling mutation"):
+            kb.invalidate_descendants_for_parent_reopen(
+                conn,
+                sibling,
+                author="fixture",
+            )
         assert conn.execute("SELECT count(*) FROM task_runs").fetchone()[0] == 0
         assert conn.execute(
             "SELECT count(*) FROM task_events WHERE kind = ?",

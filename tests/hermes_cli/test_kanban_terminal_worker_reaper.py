@@ -147,3 +147,33 @@ def test_one_failing_row_does_not_abort_the_sweep(conn):
         for p in (broken, healthy):
             p.kill()
             p.wait()
+
+
+def test_lost_clear_cas_does_not_append_duplicate_retirement_proof(conn, monkeypatch):
+    tid = kb.create_task(conn, title="stale reaper", assignee="coder")
+    task = kb.claim_task(conn, tid, claimer=kb._claimer_id())
+    run_id = task.current_run_id
+    assert kb.complete_task(conn, tid, result="done", expected_run_id=run_id)
+    conn.execute(
+        "UPDATE task_runs SET worker_pid = ?, worker_started_at = ?, ended_at = ended_at - 600 WHERE id = ?",
+        (2_147_483_647, "fixture-retired-worker", run_id),
+    )
+    stale = conn.execute("SELECT * FROM task_runs WHERE id = ?", (run_id,)).fetchone()
+    conn.execute(
+        "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL WHERE id = ?",
+        (run_id,),
+    )
+    monkeypatch.setattr(kbd, "_worker_alive", lambda *_args: False)
+    reaped = []
+    kbd._reap_terminal_worker_row(
+        conn,
+        stale,
+        kb._host_prefix(),
+        lambda *_args: pytest.fail("already-gone identity must not be signalled"),
+        reaped,
+    )
+    assert reaped == []
+    assert conn.execute(
+        "SELECT count(*) FROM task_events WHERE task_id = ? AND kind = 'terminal_worker_reaped'",
+        (tid,),
+    ).fetchone()[0] == 0

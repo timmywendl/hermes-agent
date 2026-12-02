@@ -100,10 +100,13 @@ def _conn(board: Optional[str] = None):
 
 @contextmanager
 def _board_conn(board: Optional[str]) -> Iterator[tuple[Optional[str], sqlite3.Connection]]:
-    """Resolve the ``board`` query param, open a connection, close it on exit."""
+    """Resolve/open a Board and map its fail-closed mutation refusals to 409."""
     board = _resolve_board(board)
     with closing(_conn(board=board)) as conn:
-        yield board, conn
+        try:
+            yield board, conn
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _with_board_pinned(board: Optional[str], fn: Callable[[], Any]) -> Any:
@@ -118,6 +121,11 @@ def _require(getter: Callable, conn: sqlite3.Connection, ident, label: str):
     if obj is None:
         raise HTTPException(status_code=404, detail=f"{label} {ident} not found")
     return obj
+
+
+def _require_board_execution_enabled(action: str) -> None:
+    if not kbd.BOARD_EXECUTION_ENABLED:
+        raise PermissionError(f"{action}: execution paused: {kbd.BOARD_EXECUTION_PAUSE_REASON}")
 
 
 def _run_aux(board: Optional[str], module: str, fn: str, task_id: str, author: Optional[str]) -> Any:
@@ -608,6 +616,8 @@ def _apply_status(conn, task_id: str, s: str, p, unknown_detail: str) -> bool:
     for ``running`` or an unknown status (``unknown_detail``)."""
     if s == "running":
         raise _StatusRejected(_RUNNING_DIRECT_MSG)
+    if s in {"ready", "review"}:
+        _require_board_execution_enabled("dashboard status transition")
     handler = _STATUS_HANDLERS.get(s)
     if handler is None:
         raise _StatusRejected(unknown_detail)
@@ -671,6 +681,9 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
     """PATCH title/body phase: one UPDATE + ``edited`` event, then the post-commit observer
     (field names only — values never leave the DB via this payload)."""
     with kanban_db.write_txn(conn):
+        from hermes_cli.kanban_execution_grant import assert_no_grant_sibling_mutation
+
+        assert_no_grant_sibling_mutation(conn, task_id, "dashboard title/body edit")
         sets, vals = [], []
         if payload.title is not None:
             if not payload.title.strip():
@@ -745,7 +758,12 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
     so attempt history isn't orphaned; the worker is killed only AFTER the txn commits."""
     terminations: list[tuple[Optional[int], Optional[str], Optional[int]]] = []
     effective_status = new_status
+    if new_status in {"ready", "review", "running"}:
+        _require_board_execution_enabled("dashboard status transition")
     with kanban_db.write_txn(conn):
+        from hermes_cli.kanban_execution_grant import assert_no_grant_sibling_mutation
+
+        assert_no_grant_sibling_mutation(conn, task_id, "dashboard status transition")
         prev = conn.execute(
             "SELECT status, current_run_id, worker_pid, claim_lock, worker_started_at FROM tasks WHERE id = ?",
             (task_id,)).fetchone()

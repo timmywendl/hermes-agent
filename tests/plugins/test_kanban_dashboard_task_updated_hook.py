@@ -22,7 +22,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.plugins import get_plugin_manager
 
 
-def _load_plugin_router():
+def _load_plugin_module():
     repo_root = Path(__file__).resolve().parents[2]
     plugin_file = repo_root / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
     assert plugin_file.exists(), f"plugin file missing: {plugin_file}"
@@ -33,7 +33,11 @@ def _load_plugin_router():
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
-    return mod.router
+    return mod
+
+
+def _load_plugin_router():
+    return _load_plugin_module().router
 
 
 @pytest.fixture
@@ -101,3 +105,39 @@ def test_bulk_priority_fires_task_updated_per_task(client, captured_updates):
     fired = {kw["task_id"]: kw for kw in captured_updates}
     assert set(fired) == {tid1, tid2}
     assert all(kw["changed_fields"] == ["priority"] for kw in fired.values())
+
+
+def test_board_pause_refuses_dashboard_ready_transition_before_write(kanban_home, monkeypatch):
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    tid = _make_task("paused")
+    module = _load_plugin_module()
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", False)
+    with kbc.connect_closing() as conn:
+        before = tuple(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
+        with pytest.raises(PermissionError, match="execution paused"):
+            module._set_status_direct(conn, tid, "ready")
+        assert tuple(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()) == before
+
+
+def test_board_permission_refusal_is_an_explicit_http_conflict(client, monkeypatch):
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    tid = _make_task("paused-http")
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", False)
+    response = client.patch(
+        f"/api/plugins/kanban/tasks/{tid}",
+        json={"status": "ready"},
+    )
+    assert response.status_code == 409
+    assert "execution paused" in response.json()["detail"]
+
+
+def test_direct_running_refusal_precedes_board_pause(kanban_home, monkeypatch):
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    module = _load_plugin_module()
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", False)
+    with kbc.connect_closing() as conn:
+        with pytest.raises(module._StatusRejected, match="Cannot set status"):
+            module._apply_status(conn, "t_absent", "running", None, "unknown")

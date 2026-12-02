@@ -24,6 +24,12 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 
 
+@pytest.fixture(autouse=True)
+def _retained_dispatch_engine(monkeypatch):
+    """This file's Popen seam is synthetic; keep the legacy engine contract explicit."""
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", True)
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------

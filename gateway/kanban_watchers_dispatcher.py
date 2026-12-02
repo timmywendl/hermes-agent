@@ -250,6 +250,10 @@ class _KanbanDispatcher:
         Runs before dispatch fans out; the per-tick cap keeps a bulk triage
         load from burst-spending the aux LLM. Returns the number decomposed.
         """
+        from hermes_cli.kanban_db_dispatch import BOARD_EXECUTION_ENABLED
+
+        if not BOARD_EXECUTION_ENABLED:
+            return 0
         try:
             from hermes_cli import kanban_decompose as _decomp
         except Exception as exc:  # pragma: no cover

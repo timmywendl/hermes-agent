@@ -350,6 +350,7 @@ def _wave2_owner_binding(conn, task_id, run_id, admitted, owner):
     import math
     from pathlib import Path
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_execution_grant as keg
     try:
         counts = dict(conn.execute("SELECT kind,count(*) FROM task_events WHERE task_id=? AND run_id=? "
                                    "AND kind IN ('owner_admitted','owner_admission_bound') GROUP BY kind",
@@ -359,11 +360,17 @@ def _wave2_owner_binding(conn, task_id, run_id, admitted, owner):
         marker, binding = admitted[1], owner[1]
         request = marker['request_id']
         identity = json.loads(request.removeprefix('kanban:'))
-        if (not request.startswith('kanban:') or not isinstance(identity, list) or len(identity) != 3
-                or identity[1:] != [task_id, run_id] or type(identity[2]) is not int
+        if (not request.startswith('kanban:') or not isinstance(identity, list) or len(identity) not in {3, 6}
+                or identity[1:3] != [task_id, run_id] or type(identity[2]) is not int
                 or kb._require_slug(identity[0]) != identity[0]
                 or request != 'kanban:' + json.dumps(identity, separators=(',', ':'))):
             return False
+        if len(identity) == 6:
+            receipt = keg.run_receipt_for_task(conn, task_id, run_id)
+            if (receipt is None
+                    or identity[3:] != [receipt['grant_id'], receipt['digest'], receipt['phase_index']]):
+                return False
+            keg.validate_run_receipt(conn, receipt)
         board_file = conn.execute('PRAGMA database_list').fetchone()[2]
         if not board_file or Path(board_file).resolve() != kb.kanban_db_path(board=identity[0]).resolve():
             return False
@@ -375,7 +382,7 @@ def _wave2_owner_binding(conn, task_id, run_id, admitted, owner):
         return (isinstance(binding.get('admission_id'), str) and bool(binding['admission_id'])
                 and isinstance(binding.get('session_id'), str) and bool(binding['session_id'])
                 and all(binding.get(k) == marker.get(k) for k in ('session_id', 'request_id')))
-    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, keg.TaskExecutionGrantError):
         return False
 
 
@@ -434,7 +441,9 @@ def wave2_review_refusal(conn, task_id, run_id, expected_claim_lock=None):
 def event_gc_sql():
     """Preserve admission and delivery evidence only for selected Wave 2 tasks."""
     return (
-        "DELETE FROM task_events WHERE created_at < ? AND kind NOT IN ('created', 'decomposed', 'workspace_bound') "
+        "DELETE FROM task_events WHERE created_at < ? AND kind NOT IN "
+        "('created', 'decomposed', 'workspace_bound', 'task_execution_grant_issued', "
+        "'task_execution_grant_consumed', 'task_execution_grant_terminal') "
         "AND task_id IN (SELECT id FROM tasks WHERE status IN ('done', 'archived')) "
         "AND (kind NOT IN ('owner_admitted', 'owner_admission_bound', 'wave2_publication_intent', 'wave2_publication_attempt', 'wave2_handoff', 'wave2_verdict') "
         "OR task_id NOT IN (SELECT id FROM tasks WHERE created_by='ai-colleague-stage3' UNION "

@@ -16,6 +16,88 @@ def require_board_execution_enabled():
         raise RuntimeStoreError('board_execution_paused', detail=BOARD_EXECUTION_PAUSE_REASON)
 
 
+def _raise_invalid_kanban_claim(exc):
+    if isinstance(exc, RuntimeStoreError) and exc.reason == 'board_execution_paused':
+        raise exc
+    raise RuntimeStoreError('invalid_kanban_claim') from exc
+
+
+_BASE_KANBAN_PARAMS = frozenset({"board", "task_id", "run_id", "claim_lock"})
+
+
+def _valid_kanban_params(params):
+    keys = set(params)
+    return keys in (
+        _BASE_KANBAN_PARAMS,
+        _BASE_KANBAN_PARAMS | {"db"},
+        _BASE_KANBAN_PARAMS | {"execution_grant"},
+        _BASE_KANBAN_PARAMS | {"db", "execution_grant"},
+    )
+
+
+def _kanban_request_id(params):
+    grant = params.get("execution_grant")
+    if grant is None:
+        return "kanban:" + json.dumps(
+            [params.get("board"), params.get("task_id"), params.get("run_id")],
+            separators=(",", ":"),
+        )
+    if not isinstance(grant, dict):
+        raise RuntimeStoreError("invalid_kanban_claim")
+    return "kanban:" + json.dumps(
+        [
+            params.get("board"),
+            params.get("task_id"),
+            params.get("run_id"),
+            grant.get("grant_id"),
+            grant.get("digest"),
+            grant.get("phase_index"),
+        ],
+        separators=(",", ":"),
+    )
+
+
+def _execution_receipt_matches_claim(receipt, claim):
+    return isinstance(receipt, dict) and all(
+        receipt.get(key) == claim.get(key)
+        for key in ("task_id", "run_id", "claim_lock")
+    )
+
+
+def _require_execution_receipt_matches_claim(receipt, claim, reason):
+    if not _execution_receipt_matches_claim(receipt, claim):
+        raise RuntimeStoreError(reason)
+
+
+def _grant_context(policy):
+    try:
+        context = json.loads(policy.kanban_json or "{}")
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return context if isinstance(context, dict) else None
+
+
+def _validate_policy_execution_grant(policy):
+    from hermes_cli import kanban_execution_grant as keg
+
+    context = _grant_context(policy)
+    receipt = context.get("execution_grant") if context else None
+    if receipt is None:
+        require_board_execution_enabled()
+        return
+    try:
+        with closing(sqlite3.connect(
+            Path(context["db"]).resolve(strict=True).as_uri() + "?mode=ro",
+            uri=True,
+        )) as conn:
+            conn.row_factory = sqlite3.Row
+            grant, _phase = keg.validate_run_receipt(conn, receipt)
+            if context.get("execution_allowed_source_paths") != grant["allowed_source_paths"]:
+                raise keg.TaskExecutionGrantError("Grant source boundary drifted")
+    except (KeyError, TypeError, OSError, sqlite3.Error, keg.TaskExecutionGrantError) as exc:
+        raise RuntimeStoreError("unknown_execution") from exc
+
+
 def _board_policy(policy):
     """Independent persisted markers survive a changed source or absent Kanban context."""
     try:
@@ -75,20 +157,24 @@ def check_board_execution(authority, ref, *, conn=None, policy=None):
     from hermes_cli.kanban_db_dispatch import BOARD_EXECUTION_ENABLED
     if BOARD_EXECUTION_ENABLED:
         return
-    if policy is not None and _board_policy(vars(policy)):
-        require_board_execution_enabled()
+    policy_is_board = policy is not None and _board_policy(vars(policy))
     if conn is None:
+        if policy_is_board and (authority is None or ref is None):
+            raise RuntimeStoreError('storage_unavailable')
         with authority.db._read_ctx() as read:
-            return check_board_execution(authority, ref, conn=read)
+            return check_board_execution(authority, ref, conn=read, policy=policy)
     from hermes_state_local import POLICY_PREFIX
     from gateway.config import Platform
     row = conn.execute('SELECT source,chat_id FROM sessions WHERE id=?', (ref.session_id,)).fetchone()
     saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + ref.session_id,)).fetchone()
     live = authority.sessions.get(ref.session_id)
     local = live is not None and live.source is not None and live.source.platform == Platform.LOCAL
-    if _board_lineage(authority, conn, ref.session_id):
-        require_board_execution_enabled()
+    board_lineage = _board_lineage(authority, conn, ref.session_id)
     if saved is None:
+        if policy_is_board:
+            raise RuntimeStoreError('storage_unavailable')
+        if board_lineage:
+            require_board_execution_enabled()
         if local or (row is not None and str(row[1] or '').startswith('local-')):
             raise RuntimeStoreError('storage_unavailable')
         return
@@ -97,19 +183,56 @@ def check_board_execution(authority, ref, *, conn=None, policy=None):
         if (receipt['session_id'] != ref.session_id or receipt['profile_id'] != authority.profile_id
                 or not isinstance(receipt['request_id'], str)):
             raise ValueError('invalid receipt identity')
-        if receipt['request_id'].startswith('kanban:') or _board_policy(receipt['policy']):
-            require_board_execution_enabled()
-        # Reject partial/malformed local provenance rather than falling back to a default session.
         from gateway.session_policy import restore_policy
-        restore_policy(receipt['policy'])
+        restored = restore_policy(receipt['policy'])
+        if policy_is_board and policy != restored:
+            raise ValueError('live policy differs from its persisted session receipt')
+        if (
+            board_lineage
+            or receipt['request_id'].startswith('kanban:')
+            or _board_policy(receipt['policy'])
+            or policy_is_board
+        ):
+            _validate_policy_execution_grant(restored)
+        # Reject partial/malformed local provenance rather than falling back to a default session.
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         if isinstance(exc, RuntimeStoreError):
             raise
         raise RuntimeStoreError('storage_unavailable') from exc
 
 
+def _validate_admission_execution_grant(conn, params, *, require_current):
+    """Bind one Owner admission check to the exact durable Grant Run receipt."""
+    from hermes_cli.kanban_db_dispatch import BOARD_EXECUTION_ENABLED
+
+    receipt = params.get("execution_grant")
+    if receipt is None:
+        if not BOARD_EXECUTION_ENABLED:
+            require_board_execution_enabled()
+        return None
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("task_id") != params.get("task_id")
+        or receipt.get("run_id") != params.get("run_id")
+        or receipt.get("claim_lock") != params.get("claim_lock")
+    ):
+        raise RuntimeStoreError("unknown_execution")
+    from hermes_cli import kanban_execution_grant as keg
+
+    try:
+        grant, _phase = keg.validate_run_receipt(
+            conn,
+            receipt,
+            require_current=require_current,
+        )
+    except keg.TaskExecutionGrantError as exc:
+        raise RuntimeStoreError("unknown_execution") from exc
+    return grant
+
+
 def build_kanban_policy(connection, params, config):
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_execution_grant import TaskExecutionGrantError
     from hermes_cli.profiles import resolve_profile_env
     from gateway.session_policy import build_policy
     authority, actor = connection.authority, connection.actor
@@ -117,10 +240,11 @@ def build_kanban_policy(connection, params, config):
         raise RuntimeStoreError('permission_denied')
     if actor.profile_id != authority.profile_id:
         raise RuntimeStoreError('profile_mismatch')
-    if (set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
+    if (not _valid_kanban_params(params)
             or any(not isinstance(params[k], str) or not params[k] for k in ('board', 'task_id', 'claim_lock'))
             or type(params['run_id']) is not int):
         raise RuntimeStoreError('invalid_params')
+    execution_contract = None
     try:
         board = kb._require_slug(params['board'])
         path = Path(params['db']).resolve(strict=True) if 'db' in params else kb.kanban_db_path(board=board).resolve()
@@ -132,13 +256,38 @@ def build_kanban_policy(connection, params, config):
                     or task.current_run_id != params['run_id'] or run['task_id'] != task.id
                     or task.claim_lock != params['claim_lock'] or run['claim_lock'] != task.claim_lock):
                 raise RuntimeStoreError('stale_kanban_claim')
+            from hermes_cli.kanban_db_dispatch import BOARD_EXECUTION_ENABLED
+            from hermes_cli import kanban_execution_grant as keg
+            execution_grant = params.get("execution_grant")
+            if not BOARD_EXECUTION_ENABLED:
+                if execution_grant is None:
+                    require_board_execution_enabled()
+                execution_contract, _phase = keg.validate_run_receipt(conn, execution_grant)
+                _require_execution_receipt_matches_claim(
+                    execution_grant,
+                    params,
+                    "invalid_kanban_claim",
+                )
+            elif execution_grant is not None:
+                raise RuntimeStoreError("invalid_kanban_claim")
             if Path(resolve_profile_env(task.assignee)).resolve() != Path(authority.profile_id).resolve():
                 raise RuntimeStoreError('profile_mismatch')
             bound = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
                                  (task.id, task.current_run_id)).fetchone()
-            if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
+            if bound and json.loads(bound[0])['request_id'] != _kanban_request_id(params):
                 raise RuntimeStoreError('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
+            if execution_contract is not None:
+                allowed = "\n".join(
+                    f"- `{path}`" for path in execution_contract["allowed_source_paths"]
+                )
+                reviewer = execution_contract["phases"][1]["assignee"]
+                context += (
+                    "\n## TaskExecutionGrantV1 source boundary\n"
+                    "Only the following repository-relative source paths are authorized:\n"
+                    f"{allowed}\n"
+                    f"The exact independent Reviewer is `{reviewer}`.\n"
+                )
             skills = list(task.skills or ())
             review = kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review'
             from hermes_cli.kanban_pr_acceptance_store import wave2_enabled
@@ -153,8 +302,8 @@ def build_kanban_policy(connection, params, config):
             if review:
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
-    except (ValueError, OSError, sqlite3.Error) as exc:
-        raise RuntimeStoreError('invalid_kanban_claim') from exc
+    except (ValueError, OSError, sqlite3.Error, TaskExecutionGrantError) as exc:
+        _raise_invalid_kanban_claim(exc)
     cwd = task.workspace_path
     params_policy = {'source': 'cli', 'cwd': cwd}
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
@@ -170,6 +319,9 @@ def build_kanban_policy(connection, params, config):
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
+    if execution_contract is not None:
+        context["execution_allowed_source_paths"] = execution_contract["allowed_source_paths"]
+        context["execution_reviewer"] = execution_contract["phases"][1]["assignee"]
     context['db'] = str(path)
     if external_review:
         context['claude_review'] = config.get('kanban', {}).get('claude_review')
@@ -181,6 +333,20 @@ def build_kanban_policy(connection, params, config):
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
     return replace(policy, source='kanban', platform='cli', toolsets=tuple(sorted(set(policy.toolsets) | {'kanban'})),
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
+
+
+def _committed_admission_receipt(authority, committed, payload):
+    """Return one exact prior admission without submitting new work."""
+    if (
+        not isinstance(committed, dict)
+        or committed.get("intent") != "queue"
+        or committed.get("payload") != payload
+    ):
+        raise RuntimeStoreError("unknown_execution")
+    try:
+        return authority._receipt(committed)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise RuntimeStoreError("unknown_execution") from exc
 
 
 def _bind_owner_admission(conn, params, session_id, request_id, admission_id):
@@ -209,6 +375,7 @@ def _bind_owner_admission(conn, params, session_id, request_id, admission_id):
                 or any(markers[0].get(k) != expected[k] for k in ('session_id', 'request_id'))
                 or len(bindings) > 1 or any(not isinstance(x, dict) or x != expected for x in bindings)):
             raise RuntimeStoreError('unknown_execution')
+        _validate_admission_execution_grant(conn, params, require_current=not bindings)
         # An exact existing receipt is read-only even after this Run ended or was superseded.
         if bindings:
             return
@@ -219,7 +386,9 @@ def _bind_owner_admission(conn, params, session_id, request_id, admission_id):
 
 
 async def run_task(connection, params):
-    require_board_execution_enabled()
+    from hermes_cli.kanban_db_dispatch import BOARD_EXECUTION_ENABLED
+    if not BOARD_EXECUTION_ENABLED and params.get("execution_grant") is None:
+        require_board_execution_enabled()
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise RuntimeStoreError('permission_denied')
     from gateway.run import _load_gateway_config
@@ -235,13 +404,13 @@ async def run_task(connection, params):
     owner_db = str(await asyncio.to_thread(Path(authority.db.db_path).resolve))
     # The dispatcher attempt is the durable request identity, including after the
     # task closes. Retry checks the saved claim, never reinterprets updated cards.
-    request_id = 'kanban:' + json.dumps([params.get('board'), params.get('task_id'), params.get('run_id')], separators=(',', ':'))
+    request_id = _kanban_request_id(params)
     sid = local_identity(authority.profile_id, connection.actor.subject, request_id)
     saved = local_receipt(authority.db, sid) if authority.db.get_session(sid) is not None else None
     if saved:
         policy = restore_policy(saved['policy'])
         context = json.loads(policy.kanban_json or '{}')
-        if (not connection.native_owner or set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
+        if (not connection.native_owner or not _valid_kanban_params(params)
                 or any(params[k] != context.get(k) for k in params)):
             raise RuntimeStoreError('permission_denied')
         from gateway.session_local_recovery import restore_local_session
@@ -255,16 +424,35 @@ async def run_task(connection, params):
     import os
     import psutil
     context = json.loads(policy.kanban_json)
+    from hermes_state_runtime import find_session_admission
+    committed = None if not saved else await asyncio.to_thread(
+        find_session_admission,
+        authority.db,
+        principal_id=connection.actor.subject,
+        session_id=ref.session_id,
+        request_id=request_id,
+    )
 
     def admit_claim():
         # The Kanban DB is the cross-profile dispatch bus (busy_timeout up to 120 s): the claim
         # check and its marker share one write transaction, off the owner loop.
         with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
+            marker = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
+                                  (params['task_id'], params['run_id'])).fetchone()
+            grant = _validate_admission_execution_grant(
+                conn,
+                params,
+                # A terminal/reclaimed Run can only replay a submission already
+                # committed by this exact Owner admission.  A marker alone sits
+                # before submit and never authorizes fresh work after closure.
+                require_current=marker is None or committed is None,
+            )
+            if grant is not None:
+                if context.get("execution_allowed_source_paths") != grant["allowed_source_paths"]:
+                    raise RuntimeStoreError("unknown_execution")
             # Either this exact attempt was already admitted to this session (retry after a
             # crash between session creation and admission), or the claim is still current
             # now; a reclaimed/closed task never reaches resume/submit.
-            marker = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
-                                  (params['task_id'], params['run_id'])).fetchone()
             if marker:
                 if json.loads(marker[0])['session_id'] != ref.session_id:
                     raise RuntimeStoreError('stale_kanban_claim')
@@ -305,13 +493,20 @@ async def run_task(connection, params):
     # card (approvals.single_query_mode applies). Never unattended: that is `-z`'s auto-approval.
     # A retry of an attempt admitted before cards were finite resubmits its committed payload,
     # so the store returns the original receipt instead of admission_conflict.
-    from hermes_state_runtime import find_session_admission
-    committed = None if not saved else await asyncio.to_thread(find_session_admission, authority.db,
-        principal_id=connection.actor.subject, session_id=ref.session_id, request_id=request_id)
     payload: dict = {'text': f'work kanban task {params["task_id"]}'}
     if committed is None or 'finite' in committed['payload']:
         payload['finite'] = True
-    receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'))
+    if committed is None:
+        receipt = await authority.submit(
+            connection.actor,
+            Submission(request_id, ref, payload, 'queue'),
+        )
+    else:
+        # ``admit_claim`` already revalidated the exact durable Grant, marker,
+        # session and committed request.  Rehydrate its immutable receipt;
+        # submitting again would run the normal live-claim guard after the Run
+        # is terminal and, more importantly, is unnecessary new work.
+        receipt = _committed_admission_receipt(authority, committed, payload)
     if wave2:
         def bind_admission():
             with connect_closing(Path(context['db'])) as conn:
@@ -347,6 +542,23 @@ def bind_worker_context(frame):
     from hermes_cli import kanban_db as kb
     with connect_closing(Path(context['db'])) as conn:
         with kb.write_txn(conn):
+            execution_grant = context.get("execution_grant")
+            if execution_grant is not None:
+                from hermes_cli import kanban_execution_grant as keg
+
+                grant, _phase = keg.validate_run_receipt(conn, execution_grant)
+                _require_execution_receipt_matches_claim(
+                    execution_grant,
+                    context,
+                    "unknown_execution",
+                )
+                if context.get("execution_allowed_source_paths") != grant["allowed_source_paths"]:
+                    raise RuntimeStoreError("unknown_execution")
+            else:
+                from hermes_cli.kanban_db_dispatch import BOARD_EXECUTION_ENABLED
+
+                if not BOARD_EXECUTION_ENABLED:
+                    require_board_execution_enabled()
             task = kb.get_task(conn, context['task_id'])
             if (task is None or task.status != 'running' or task.current_run_id != context['run_id']
                     or task.claim_lock != context['claim_lock']):
@@ -364,6 +576,12 @@ def bind_worker_context(frame):
                              'started_at': fingerprint}, run_id=context['run_id'])
             claimed = conn.execute("SELECT payload, created_at FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed' ORDER BY id DESC LIMIT 1",
                                    (task.id, context['run_id'])).fetchone()
+    if context.get("execution_grant") is not None:
+        env["HERMES_TASK_EXECUTION_GRANT"] = json.dumps(
+            context["execution_grant"],
+            sort_keys=True,
+            separators=(",", ":"),
+        )
     # Heartbeats extend the claim by the TTL the dispatcher claimed it with (a spawned worker
     # inherited it from the dispatcher's environment); this daemon's own default is not that.
     expires = json.loads(claimed[0]).get('expires') if claimed else None

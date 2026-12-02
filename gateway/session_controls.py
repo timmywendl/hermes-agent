@@ -73,6 +73,7 @@ def _kanban_finish_projection(db, *, admission_id, session_id, profile_home):
     from hermes_state_local import local_receipt
     from hermes_state_terminal import owner_finish_projection
     from gateway.session_policy import restore_policy
+    from gateway.session_kanban import _kanban_request_id
     unknown = {'receipt': 'UNKNOWN', 'ack': 'UNKNOWN', 'physical_retirement': 'UNKNOWN'}
     try:
         policy = restore_policy(local_receipt(db, session_id)['policy'])
@@ -81,7 +82,7 @@ def _kanban_finish_projection(db, *, admission_id, session_id, profile_home):
                 or any(not isinstance(context.get(k), str) or not context[k] for k in ('board', 'task_id', 'claim_lock'))
                 or type(context.get('run_id')) is not int):
             return unknown
-        request = 'kanban:' + json.dumps([context['board'], context['task_id'], context['run_id']], separators=(',', ':'))
+        request = _kanban_request_id(context)
         return owner_finish_projection(db, admission_id=admission_id, session_id=session_id,
                                        expected_request_id=request, profile_home=profile_home)
     except (RuntimeStoreError, ValueError, TypeError, KeyError, AttributeError):

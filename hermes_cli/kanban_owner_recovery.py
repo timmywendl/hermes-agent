@@ -145,6 +145,7 @@ async def _read_owner_finish(conn, task_id, run_id, *, profile_home):
     """
     import asyncio
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_execution_grant as keg
     from hermes_cli.gateway_client import connect_gateway
     from hermes_cli.gateway_runtime import discover_gateway_endpoint
     from urllib.parse import urlsplit
@@ -175,10 +176,17 @@ async def _read_owner_finish(conn, task_id, run_id, *, profile_home):
                 or bound[0]['session_id'] != admitted[0].get('session_id')):
             return result
         identity = json.loads(admitted[0]['request_id'][len('kanban:'):])
-        if (not isinstance(identity, list) or len(identity) != 3 or identity[1:] != [task_id, run_id]
+        if (not isinstance(identity, list) or len(identity) not in {3, 6}
+                or identity[1:3] != [task_id, run_id] or type(identity[2]) is not int
                 or kb._require_slug(identity[0]) != identity[0]
                 or admitted[0]['request_id'] != 'kanban:' + json.dumps(identity, separators=(',', ':'))):
             return result
+        if len(identity) == 6:
+            receipt = keg.run_receipt_for_task(conn, task_id, run_id)
+            if (receipt is None
+                    or identity[3:] != [receipt['grant_id'], receipt['digest'], receipt['phase_index']]):
+                return result
+            keg.validate_run_receipt(conn, receipt, require_current=False)
         db_row = next((r for r in conn.execute('PRAGMA database_list') if r[1] == 'main'), None)
         if db_row is None or not await asyncio.to_thread(_matches_native_board, db_row[2], identity[0]):
             return result
@@ -209,5 +217,6 @@ async def _read_owner_finish(conn, task_id, run_id, *, profile_home):
             if finish.get('ack') == 'RECORDED':
                 result['ack'] = 'RECORDED'
         return result
-    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, ImportError, WebSocketException):
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, ImportError,
+            WebSocketException, keg.TaskExecutionGrantError):
         return result

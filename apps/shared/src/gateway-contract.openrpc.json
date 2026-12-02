@@ -20966,6 +20966,19 @@
             ],
             "default": null,
             "title": "Db"
+          },
+          "execution_grant": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Execution Grant"
           }
         },
         "required": [

@@ -114,6 +114,9 @@ def decompose_triage_task(
     # (create_task, link_tasks, add_comment) must not be called in here.
     now = int(time.time())
     with write_txn(conn):
+        from hermes_cli.kanban_execution_grant import assert_no_grant_sibling_mutation
+
+        assert_no_grant_sibling_mutation(conn, task_id, "decompose_triage_task")
         root_row = conn.execute(
             "SELECT id, status, tenant, workspace_kind, workspace_path "
             "FROM tasks WHERE id = ?", (task_id,),

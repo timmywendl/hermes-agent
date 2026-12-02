@@ -143,7 +143,8 @@ def dispatch_granted_target(
     The global dispatcher is deliberately paused while a Grant is active, so
     this exact-target path must also own the existing failure/reap phase.  It
     never promotes or spawns siblings: ``recompute_ready`` is Grant-frozen and
-    only the exact target is consumed below.
+    only the exact target is consumed below.  The Human-bound reviewer phase
+    deliberately supersedes the ordinary board-wide ``review_dispatch`` knob.
     """
     from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli import kanban_db_dispatch_spawn as kbds
@@ -896,8 +897,10 @@ def validate_run_receipt(
     *,
     require_current: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Verify issuance, Board, Task, phase, Run and claim identity."""
+    """Verify the durable receipt and, by default, its current live claim."""
     receipt, ref, grant, phase = _validate_durable_run_receipt(conn, receipt)
+    if not require_current:
+        return grant, phase
     task_binding, _identity = _task_identity(conn, receipt["task_id"])
     if task_binding != grant["task"]:
         raise TaskExecutionGrantError("Grant Task identity drifted after consumption")
@@ -913,7 +916,7 @@ def validate_run_receipt(
         "SELECT status FROM task_runs WHERE id = ?",
         (receipt["run_id"],),
     ).fetchone()
-    if require_current and (
+    if (
         task is None
         or task["status"] != "running"
         or task["assignee"] != phase["assignee"]
@@ -995,10 +998,11 @@ def _source_boundary_paths(
             raise TaskExecutionGrantError("Grant workspace path identity drifted")
         if verify_checkout:
             kbw._verify_admitted_checkout(workspace, admission, initial=False)
+        # This is the publishable-source CAS, not a filesystem sandbox: ignored
+        # test/build artifacts cannot enter the candidate commit or its review.
         commands = (
             ("diff", "--name-only", "--no-renames", "-z", admission["base_commit"], "--"),
             ("ls-files", "--others", "--exclude-standard", "-z", "--"),
-            ("ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--"),
         )
         changed: set[str] = set()
         for args in commands:

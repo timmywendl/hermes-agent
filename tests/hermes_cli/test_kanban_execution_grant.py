@@ -661,7 +661,7 @@ def test_source_boundary_is_enforced_at_handoff_and_approval(grant_board, monkey
         assert not any(in_txn and timeout > 5 for in_txn, timeout, _command in git_checks)
 
 
-def test_source_boundary_rejects_ignored_untracked_path(grant_board):
+def test_source_boundary_ignores_build_artifacts_but_rejects_untracked_source(grant_board):
     with kbc.connect_closing() as conn:
         grant, _ref = _issue(conn, grant_board)
         workspace = _materialize_workspace(grant_board)
@@ -669,7 +669,10 @@ def test_source_boundary_rejects_ignored_untracked_path(grant_board):
         exclude = raw_exclude if raw_exclude.is_absolute() else workspace / raw_exclude
         exclude.parent.mkdir(parents=True, exist_ok=True)
         exclude.write_text("hidden.out\n", encoding="utf-8")
-        (workspace / "hidden.out").write_text("must remain visible\n", encoding="utf-8")
+        (workspace / "hidden.out").write_text("disposable build output\n", encoding="utf-8")
+        assert keg.validate_source_boundary(conn, grant) == ()
+
+        (workspace / "outside.py").write_text("untracked source\n", encoding="utf-8")
         with pytest.raises(keg.TaskExecutionGrantError, match="source boundary exceeded"):
             keg.validate_source_boundary(conn, grant)
 
@@ -1446,7 +1449,7 @@ def test_cli_claim_unblock_and_promote_cannot_bypass_closed_d(grant_board, monke
 def test_owner_and_final_spawn_recheck_reject_post_claim_identity_drift(
     grant_board, monkeypatch,
 ):
-    from gateway.session_kanban import check_board_execution
+    from gateway.session_kanban import _validate_policy_execution_grant
     from hermes_state_runtime import RuntimeStoreError
 
     with kbc.connect_closing() as conn:
@@ -1473,13 +1476,13 @@ def test_owner_and_final_spawn_recheck_reject_post_claim_identity_drift(
             }
         ),
     )
-    check_board_execution(None, None, policy=policy)
+    _validate_policy_execution_grant(policy)
 
     with kbc.connect_closing() as conn, kb.write_txn(conn):
         conn.execute("UPDATE tasks SET title = 'post-claim drift' WHERE id = ?", (task.id,))
 
     with pytest.raises(RuntimeStoreError, match="unknown_execution"):
-        check_board_execution(None, None, policy=policy)
+        _validate_policy_execution_grant(policy)
     monkeypatch.setattr(
         kbd.subprocess,
         "Popen",
@@ -1629,13 +1632,102 @@ def test_owner_policy_binds_grant_source_and_profile_identity(grant_board, monke
             profile_id=str(profile_home),
             sessions={},
         )
-        check_board_execution(authority, SimpleNamespace(session_id=session_id))
+        ref = SimpleNamespace(session_id=session_id)
+        check_board_execution(authority, ref, policy=policy)
+        from dataclasses import replace
+        from hermes_state_runtime import RuntimeStoreError
+
+        with pytest.raises(RuntimeStoreError, match="storage_unavailable"):
+            check_board_execution(
+                authority,
+                SimpleNamespace(session_id="another-session"),
+                policy=policy,
+            )
+        with pytest.raises(RuntimeStoreError, match="storage_unavailable"):
+            check_board_execution(authority, ref, policy=replace(policy, model="other-model"))
         with kbc.connect_closing() as conn, kb.write_txn(conn):
             conn.execute(
                 "UPDATE tasks SET title = 'persisted owner drift' WHERE id = ?",
                 (task.id,),
             )
-        from hermes_state_runtime import RuntimeStoreError
-
         with pytest.raises(RuntimeStoreError, match="unknown_execution"):
-            check_board_execution(authority, SimpleNamespace(session_id=session_id))
+            check_board_execution(authority, ref, policy=policy)
+
+
+def test_terminal_owner_admission_replay_uses_durable_grant_receipt(grant_board):
+    from gateway.session_kanban import (
+        _bind_owner_admission,
+        _kanban_request_id,
+        _validate_admission_execution_grant,
+    )
+    from hermes_state_runtime import RuntimeStoreError
+
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        params = {
+            "board": "default",
+            "task_id": task.id,
+            "run_id": task.current_run_id,
+            "claim_lock": task.claim_lock,
+            "execution_grant": receipt,
+        }
+        request_id = _kanban_request_id(params)
+        with kb.write_txn(conn):
+            kb._append_event(
+                conn,
+                task.id,
+                "owner_admitted",
+                {"session_id": "grant-session", "request_id": request_id},
+                run_id=task.current_run_id,
+            )
+        _bind_owner_admission(
+            conn,
+            params,
+            "grant-session",
+            request_id,
+            "grant-admission",
+        )
+        with kb.write_txn(conn):
+            kb._end_run(conn, task.id, outcome="crashed", status="ready")
+            conn.execute(
+                "UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL WHERE id=?",
+                (task.id,),
+            )
+        with pytest.raises(RuntimeStoreError, match="unknown_execution"):
+            _validate_admission_execution_grant(conn, params, require_current=True)
+        _validate_admission_execution_grant(conn, params, require_current=False)
+        _bind_owner_admission(
+            conn,
+            params,
+            "grant-session",
+            request_id,
+            "grant-admission",
+        )
+        with pytest.raises(RuntimeStoreError, match="unknown_execution"):
+            _bind_owner_admission(
+                conn,
+                params,
+                "grant-session",
+                request_id,
+                "different-admission",
+            )
+
+
+def test_kanban_request_id_rejects_non_object_grant():
+    from gateway.session_kanban import _kanban_request_id
+    from hermes_state_runtime import RuntimeStoreError
+
+    with pytest.raises(RuntimeStoreError, match="invalid_kanban_claim"):
+        _kanban_request_id(
+            {
+                "board": "default",
+                "task_id": "t_exact",
+                "run_id": 1,
+                "execution_grant": ["not", "a", "receipt"],
+            }
+        )

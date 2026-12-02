@@ -55,6 +55,8 @@ def worker_env(monkeypatch, tmp_path):
 
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", True)
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     conn = kbc.connect()
@@ -820,6 +822,23 @@ def test_unblock_happy_path(monkeypatch, worker_env):
         conn.close()
 
 
+def test_board_pause_refuses_tool_unblock_without_execution_grant(worker_env, monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    from tools import kanban_tools as kt
+
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="blocked tool target", assignee="worker")
+        assert kb.block_task(conn, tid, reason="fixture")
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", False)
+    result = json.loads(kt._handle_unblock({"task_id": tid}))
+    assert "execution paused" in result["error"]
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, tid).status == "blocked"
+
+
 def test_unblock_with_pending_parents_returns_todo(monkeypatch, tmp_path):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     home = tmp_path / ".hermes"
@@ -831,6 +850,8 @@ def test_unblock_with_pending_parents_returns_todo(monkeypatch, tmp_path):
 
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", True)
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     conn = kbc.connect()

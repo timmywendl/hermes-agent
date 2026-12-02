@@ -1,0 +1,781 @@
+"""TaskExecutionGrantV1 is exact, one-shot, ordered and Board-native."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_execution_grant as keg
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(cwd),
+            "-c",
+            "user.name=Grant Fixture",
+            "-c",
+            "user.email=grant@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+@pytest.fixture
+def grant_board(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", False)
+    kb.init_db()
+
+    source = tmp_path / "source"
+    source.mkdir()
+    subprocess.run(
+        ["git", "init", "-b", "main", str(source)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (source / "README.md").write_text("fixture\n", encoding="utf-8")
+    _git(source, "add", "README.md")
+    _git(source, "commit", "-m", "fixture")
+    _git(source, "remote", "add", "origin", "https://github.com/fixture/project.git")
+    admission = {
+        "version": 1,
+        "repo": "fixture/project",
+        "source_root": str(source.resolve()),
+        "common_dir": _git(source, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+        "remote_url": "https://github.com/fixture/project.git",
+        "base_commit": _git(source, "rev-parse", "HEAD"),
+        "branch_name": "codex/grant-fixture",
+        "workspace_root": str(tmp_path.resolve()),
+        "workspace_path": str(tmp_path.resolve() / "worktrees" / "grant-fixture-dev-01"),
+    }
+    body = json.dumps(
+        {
+            "root_id": "t_fixture_root",
+            "work_key": "fixture-work/v1",
+            "task_spec_digest": "a" * 64,
+            "task_spec": {
+                "instructions": "Change only the approved fixture files.",
+                "acceptance_criteria": "Offline fixture passes.",
+            },
+        },
+        sort_keys=True,
+    )
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(
+            conn,
+            title="exact fixture task",
+            body=body,
+            initial_status="blocked",
+            workspace_kind="worktree",
+            workspace_path=admission["workspace_path"],
+            branch_name=admission["branch_name"],
+            workspace_admission=admission,
+            project_id="",
+            completion_contract="local-only",
+            created_by="grant-fixture",
+            max_retries=1,
+            max_runtime_seconds=120,
+        )
+    yield {
+        "tmp": tmp_path,
+        "task_id": task_id,
+        "admission": admission,
+        "db": kb.kanban_db_path().resolve(),
+    }
+
+
+def _phases():
+    return [
+        {
+            "index": 0,
+            "name": "developer",
+            "lane": "blocked",
+            "assignee": "developer-fixture",
+            "provider": "fixture-provider",
+            "model": "fixture-developer",
+            "reasoning_effort": "high",
+            "max_runtime_seconds": 120,
+        },
+        {
+            "index": 1,
+            "name": "reviewer",
+            "lane": "review",
+            "assignee": "reviewer-fixture",
+            "provider": "fixture-provider",
+            "model": "fixture-reviewer",
+            "reasoning_effort": "high",
+            "max_runtime_seconds": 120,
+        },
+    ]
+
+
+def _issue(conn, board, *, now=None, expires_at=None):
+    now = int(time.time()) if now is None else int(now)
+    grant = keg.build_task_execution_grant(
+        conn,
+        task_id=board["task_id"],
+        grant_id="stage-b-fixture-grant-0001",
+        issued_at=now,
+        expires_at=expires_at if expires_at is not None else now + 600,
+        phases=_phases(),
+        allowed_source_paths=["src/fixture.py", "tests/test_fixture.py"],
+    )
+    return grant, keg.issue_task_execution_grant(conn, grant, now=now)
+
+
+def test_exact_grant_dispatch_consumes_once_and_binds_workspace(grant_board, monkeypatch):
+    monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: lambda _name: True)
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: "normal")
+    seen = []
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+
+        def spawn(task, workspace, *, execution_grant=None):
+            seen.append((task.id, workspace, execution_grant))
+
+        result = kbd.dispatch_once(
+            conn,
+            target_task_id=grant_board["task_id"],
+            execution_grant=ref,
+            spawn_fn=spawn,
+        )
+        assert [item[0] for item in result.spawned] == [grant_board["task_id"]]
+        assert len(seen) == 1
+        receipt = seen[0][2]
+        assert receipt["phase_name"] == "developer"
+        assert receipt["run_id"] == kb.get_task(conn, grant_board["task_id"]).current_run_id
+        assert Path(seen[0][1]).resolve() == Path(grant_board["admission"]["workspace_path"])
+        assert keg.validate_run_receipt(conn, receipt)[1]["assignee"] == "developer-fixture"
+        with pytest.raises(keg.TaskExecutionGrantError, match="lane|claim"):
+            kbd.dispatch_once(
+                conn,
+                target_task_id=grant_board["task_id"],
+                execution_grant=ref,
+                spawn_fn=lambda *_args, **_kwargs: pytest.fail("Grant spawned twice"),
+            )
+        assert conn.execute(
+            "SELECT count(*) FROM task_runs WHERE task_id = ?",
+            (grant_board["task_id"],),
+        ).fetchone()[0] == 1
+
+
+def test_two_connections_cannot_double_consume_one_phase(grant_board):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+    barrier = threading.Barrier(2)
+
+    def consume():
+        with kbc.connect_closing() as conn:
+            barrier.wait(timeout=5)
+            try:
+                task, receipt = keg.consume_task_execution_grant(
+                    conn,
+                    ref,
+                    task_id=grant_board["task_id"],
+                )
+                return ("won", task.current_run_id, receipt["claim_lock"])
+            except keg.TaskExecutionGrantError as exc:
+                return ("lost", str(exc))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = [future.result(timeout=10) for future in (pool.submit(consume), pool.submit(consume))]
+    assert sorted(outcome[0] for outcome in outcomes) == ["lost", "won"]
+    with kbc.connect_closing() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM task_runs WHERE task_id = ?",
+            (grant_board["task_id"],),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT count(*) FROM task_events WHERE task_id = ? AND kind = ?",
+            (grant_board["task_id"], keg.CONSUMED_EVENT),
+        ).fetchone()[0] == 1
+
+
+def test_two_connections_cannot_issue_competing_grants(grant_board):
+    with kbc.connect_closing() as conn:
+        now = int(time.time())
+        grant = keg.build_task_execution_grant(
+            conn,
+            task_id=grant_board["task_id"],
+            grant_id="stage-b-fixture-grant-race",
+            issued_at=now,
+            expires_at=now + 600,
+            phases=_phases(),
+            allowed_source_paths=["src/fixture.py", "tests/test_fixture.py"],
+        )
+    barrier = threading.Barrier(2)
+
+    def issue():
+        with kbc.connect_closing() as conn:
+            barrier.wait(timeout=5)
+            try:
+                return ("won", keg.issue_task_execution_grant(conn, grant, now=now))
+            except keg.TaskExecutionGrantError as exc:
+                return ("lost", str(exc))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = [future.result(timeout=10) for future in (pool.submit(issue), pool.submit(issue))]
+    assert sorted(outcome[0] for outcome in outcomes) == ["lost", "won"]
+    with kbc.connect_closing() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM task_events WHERE kind = ?",
+            (keg.ISSUED_EVENT,),
+        ).fetchone()[0] == 1
+
+
+def test_consumption_ledger_phase_order_is_fail_closed(grant_board):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        _task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        event = conn.execute(
+            "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = ?",
+            (grant_board["task_id"], keg.CONSUMED_EVENT),
+        ).fetchone()
+        payload = json.loads(event["payload"])
+        payload["phase_index"] = 1
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_events SET payload = ? WHERE id = ?",
+                (json.dumps(payload, sort_keys=True), event["id"]),
+            )
+        with pytest.raises(keg.TaskExecutionGrantError, match="not consumed in order"):
+            keg.peek_next_phase(conn, ref)
+        assert receipt["phase_index"] == 0
+
+
+def test_expiry_task_drift_and_board_copy_fail_before_run(grant_board):
+    now = int(time.time())
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board, now=now, expires_at=now + 1)
+        with pytest.raises(keg.TaskExecutionGrantError, match="expired"):
+            keg.consume_task_execution_grant(
+                conn,
+                ref,
+                task_id=grant_board["task_id"],
+                now=now + 2,
+            )
+        assert conn.execute("SELECT count(*) FROM task_runs").fetchone()[0] == 0
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET title = 'drifted' WHERE id = ?",
+                (grant_board["task_id"],),
+            )
+        with pytest.raises(keg.TaskExecutionGrantError, match="identity drifted"):
+            keg.consume_task_execution_grant(
+                conn,
+                ref,
+                task_id=grant_board["task_id"],
+                now=now,
+            )
+        assert conn.execute("SELECT count(*) FROM task_runs").fetchone()[0] == 0
+
+    copied = grant_board["tmp"] / "copied-board.db"
+    shutil.copy2(grant_board["db"], copied)
+    with kbc.connect_closing(copied) as copied_conn:
+        with pytest.raises(keg.TaskExecutionGrantError, match="Board identity"):
+            keg.consume_task_execution_grant(
+                copied_conn,
+                ref,
+                task_id=grant_board["task_id"],
+                now=now,
+            )
+        assert copied_conn.execute("SELECT count(*) FROM task_runs").fetchone()[0] == 0
+
+def test_board_inode_replacement_fails_before_run(grant_board):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+
+    replacement = grant_board["tmp"] / "replacement-board.db"
+    shutil.copy2(grant_board["db"], replacement)
+    grant_board["db"].unlink()
+    replacement.rename(grant_board["db"])
+    with kbc.connect_closing(grant_board["db"]) as replaced_conn:
+        with pytest.raises(keg.TaskExecutionGrantError, match="Board identity"):
+            keg.consume_task_execution_grant(
+                replaced_conn,
+                ref,
+                task_id=grant_board["task_id"],
+            )
+        assert replaced_conn.execute("SELECT count(*) FROM task_runs").fetchone()[0] == 0
+
+
+def test_dependency_and_run_identity_drift_fail_closed(grant_board):
+    with kbc.connect_closing() as conn:
+        sibling = kb.create_task(
+            conn,
+            title="dependency sibling",
+            body="{}",
+            initial_status="blocked",
+        )
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (sibling,))
+        _grant, ref = _issue(conn, grant_board)
+        with kb.write_txn(conn):
+            conn.execute(
+                "INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)",
+                (sibling, grant_board["task_id"]),
+            )
+        with pytest.raises(keg.TaskExecutionGrantError, match="identity drifted"):
+            keg.consume_task_execution_grant(
+                conn,
+                ref,
+                task_id=grant_board["task_id"],
+            )
+        with kb.write_txn(conn):
+            conn.execute(
+                "DELETE FROM task_links WHERE parent_id = ? AND child_id = ?",
+                (sibling, grant_board["task_id"]),
+            )
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        bad = dict(receipt, digest="0" * 64)
+        with pytest.raises(keg.TaskExecutionGrantError, match="missing or ambiguous"):
+            keg.validate_run_receipt(conn, bad)
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET provider_override = 'drifted-provider' WHERE id = ?",
+                (task.id,),
+            )
+        with pytest.raises(keg.TaskExecutionGrantError, match="current exact claim"):
+            keg.validate_run_receipt(conn, receipt)
+
+
+def test_grant_issuance_rejects_nonterminal_dependency(grant_board):
+    with kbc.connect_closing() as conn:
+        parent = kb.create_task(
+            conn,
+            title="unfinished parent",
+            body="{}",
+            initial_status="blocked",
+        )
+        with kb.write_txn(conn):
+            conn.execute(
+                "INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)",
+                (parent, grant_board["task_id"]),
+            )
+        with pytest.raises(keg.TaskExecutionGrantError, match="dependencies are not terminal"):
+            _issue(conn, grant_board)
+        assert conn.execute("SELECT count(*) FROM task_runs").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT count(*) FROM task_events WHERE kind = ?",
+            (keg.ISSUED_EVENT,),
+        ).fetchone()[0] == 0
+
+
+def test_grant_orders_developer_review_and_terminal_completion(grant_board):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        developer, developer_receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        with pytest.raises(PermissionError, match="exact Grant Reviewer"):
+            kb.request_changes(
+                conn,
+                developer.id,
+                reason="developer cannot self-review",
+                expected_run_id=developer.current_run_id,
+                expected_claim_lock=developer.claim_lock,
+            )
+        with pytest.raises(PermissionError, match="exact Grant Reviewer"):
+            kb.request_review(
+                conn,
+                developer.id,
+                reviewer="wrong-reviewer",
+                summary="fixture candidate",
+                expected_run_id=developer.current_run_id,
+                expected_claim_lock=developer.claim_lock,
+            )
+        assert kb.get_task(conn, developer.id).status == "running"
+        assert kb.request_review(
+            conn,
+            developer.id,
+            reviewer="reviewer-fixture",
+            summary="fixture candidate",
+            expected_run_id=developer.current_run_id,
+            expected_claim_lock=developer.claim_lock,
+        )
+        assert conn.execute(
+            "SELECT outcome FROM task_runs WHERE id = ?",
+            (developer_receipt["run_id"],),
+        ).fetchone()[0] == "review_requested"
+
+        reviewer, reviewer_receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        assert reviewer.assignee == "reviewer-fixture"
+        with pytest.raises(keg.TaskExecutionGrantError, match="fully consumed"):
+            keg.consume_task_execution_grant(
+                conn,
+                ref,
+                task_id=grant_board["task_id"],
+            )
+        assert kb.complete_task(
+            conn,
+            reviewer.id,
+            summary="independent review approved",
+            expected_run_id=reviewer.current_run_id,
+            expected_claim_lock=reviewer.claim_lock,
+        )
+        assert conn.execute(
+            "SELECT count(*) FROM task_events WHERE task_id = ? AND kind = ?",
+            (reviewer.id, keg.TERMINAL_EVENT),
+        ).fetchone()[0] == 1
+        assert keg.active_task_execution_grant(conn) is None
+        with pytest.raises(keg.TaskExecutionGrantError, match="terminal"):
+            keg.validate_run_receipt(conn, reviewer_receipt)
+        conn.execute(
+            "UPDATE task_events SET created_at = 1 WHERE task_id = ? AND kind IN (?, ?, ?)",
+            (
+                reviewer.id,
+                keg.ISSUED_EVENT,
+                keg.CONSUMED_EVENT,
+                keg.TERMINAL_EVENT,
+            ),
+        )
+        conn.commit()
+        kb.gc_events(conn, older_than_seconds=0)
+        assert conn.execute(
+            "SELECT count(*) FROM task_events WHERE task_id = ? AND kind IN (?, ?, ?)",
+            (
+                reviewer.id,
+                keg.ISSUED_EVENT,
+                keg.CONSUMED_EVENT,
+                keg.TERMINAL_EVENT,
+            ),
+        ).fetchone()[0] == 4
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("model_override", "drifted-model"),
+        ("provider_override", "drifted-provider"),
+        ("reasoning_effort", "low"),
+        ("max_runtime_seconds", 999),
+    ],
+)
+def test_live_run_model_provider_and_runtime_drift_fail_closed(
+    grant_board,
+    column,
+    value,
+):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        with kb.write_txn(conn):
+            conn.execute(
+                f"UPDATE tasks SET {column} = ? WHERE id = ?",
+                (value, task.id),
+            )
+        with pytest.raises(keg.TaskExecutionGrantError, match="current exact claim"):
+            keg.validate_run_receipt(conn, receipt)
+
+
+def test_d_closed_direct_and_sibling_mutations_never_consume_grant(grant_board):
+    with kbc.connect_closing() as conn:
+        sibling = kb.create_task(
+            conn,
+            title="inert sibling",
+            body="{}",
+            initial_status="blocked",
+        )
+        _grant, _ref = _issue(conn, grant_board)
+        with pytest.raises(PermissionError, match="sibling mutation"):
+            kb.assign_task(conn, sibling, "other")
+        with pytest.raises(PermissionError, match="sibling mutation"):
+            kb.block_task(conn, sibling, reason="must remain inert")
+        with pytest.raises(PermissionError, match="sibling mutation"):
+            kb.complete_task(conn, sibling, summary="must not complete")
+        with pytest.raises(PermissionError, match="sibling mutation"):
+            kb.create_task(
+                conn,
+                title="late sibling",
+                body="{}",
+                initial_status="blocked",
+            )
+        with pytest.raises(PermissionError, match="target mutation"):
+            kb.claim_task(conn, grant_board["task_id"])
+        with pytest.raises(PermissionError, match="target mutation"):
+            kb.unblock_task(conn, grant_board["task_id"])
+        with pytest.raises(PermissionError, match="target mutation"):
+            kb.promote_task(conn, grant_board["task_id"], actor="fixture")
+        assert conn.execute("SELECT count(*) FROM task_runs").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT count(*) FROM task_events WHERE kind = ?",
+            (keg.CONSUMED_EVENT,),
+        ).fetchone()[0] == 0
+    from tools import kanban_tools as kt
+
+    result = json.loads(kt._handle_create({
+        "title": "tool sibling",
+        "assignee": "other",
+        "workspace_kind": "scratch",
+        "project": "",
+    }))
+    assert "sibling mutation" in result["error"]
+
+
+def test_cli_claim_unblock_and_promote_cannot_bypass_closed_d(grant_board, monkeypatch):
+    from hermes_cli import kanban as kanban_cli
+
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setattr(
+        kb,
+        "claim_task",
+        lambda *_args, **_kwargs: pytest.fail("CLI claim reached Board mutation"),
+    )
+    monkeypatch.setattr(
+        kb,
+        "unblock_task",
+        lambda *_args, **_kwargs: pytest.fail("CLI unblock reached Board mutation"),
+    )
+    monkeypatch.setattr(
+        kb,
+        "promote_task",
+        lambda *_args, **_kwargs: pytest.fail("CLI promote reached Board mutation"),
+    )
+    assert kanban_cli._cmd_claim(SimpleNamespace(
+        task_id=grant_board["task_id"],
+        ttl=None,
+    )) == 1
+    assert kanban_cli._cmd_unblock(SimpleNamespace(
+        task_id=grant_board["task_id"],
+    )) == 1
+    assert kanban_cli._cmd_promote(SimpleNamespace(
+        task_id=grant_board["task_id"],
+        task_ids=[],
+        reason=[],
+        dry_run=False,
+        json=False,
+    )) == 1
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, grant_board["task_id"])
+        assert task.status == "blocked"
+        assert task.current_run_id is None
+
+
+def test_owner_and_final_spawn_recheck_reject_post_claim_identity_drift(
+    grant_board, monkeypatch,
+):
+    from gateway.session_kanban import check_board_execution
+    from hermes_state_runtime import RuntimeStoreError
+
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+    policy = SimpleNamespace(
+        source="kanban",
+        request_json=json.dumps({"source": "kanban", "task_id": task.id}),
+        kanban_json=json.dumps(
+            {
+                "db": str(grant_board["db"]),
+                "task_id": task.id,
+                "run_id": task.current_run_id,
+                "claim_lock": task.claim_lock,
+                "execution_grant": receipt,
+                "execution_allowed_source_paths": [
+                    "src/fixture.py",
+                    "tests/test_fixture.py",
+                ],
+            }
+        ),
+    )
+    check_board_execution(None, None, policy=policy)
+
+    with kbc.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET title = 'post-claim drift' WHERE id = ?", (task.id,))
+
+    with pytest.raises(RuntimeStoreError, match="unknown_execution"):
+        check_board_execution(None, None, policy=policy)
+    monkeypatch.setattr(
+        kbd.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: pytest.fail("Popen reached after Grant drift"),
+    )
+    with pytest.raises(keg.TaskExecutionGrantError, match="identity drifted"):
+        kbd._default_spawn(
+            task,
+            str(grant_board["tmp"]),
+            board="default",
+            execution_grant=receipt,
+        )
+
+    with kbc.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET title = 'exact fixture task' WHERE id = ?",
+            (task.id,),
+        )
+    workspace = Path(grant_board["admission"]["workspace_path"])
+    workspace.mkdir(parents=True)
+
+    def drift_after_environment(env):
+        with kbc.connect_closing() as conn, kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET title = 'pre-Popen drift' WHERE id = ?",
+                (task.id,),
+            )
+        return env
+
+    monkeypatch.setattr("tools.process_registry.systemd_user_bus_env", drift_after_environment)
+    monkeypatch.setattr(
+        kbd,
+        "_open_worker_log",
+        lambda *_args, **_kwargs: pytest.fail("worker log opened after final Grant drift"),
+    )
+    with pytest.raises(keg.TaskExecutionGrantError, match="identity drifted"):
+        kbd._default_spawn(
+            task,
+            str(workspace),
+            board="default",
+            execution_grant=receipt,
+        )
+
+
+def test_owner_policy_binds_grant_source_and_profile_identity(grant_board, monkeypatch):
+    from contextlib import closing
+    from dataclasses import asdict
+    from gateway.session_contract import Principal
+    from gateway.session_kanban import build_kanban_policy, check_board_execution
+    from hermes_state import SessionDB
+    from hermes_state_local import POLICY_PREFIX
+
+    profile_home = grant_board["tmp"] / "profiles" / "developer-fixture"
+    profile_home.mkdir(parents=True)
+    workspace = Path(grant_board["admission"]["workspace_path"])
+    workspace.mkdir(parents=True)
+    monkeypatch.setattr(
+        "hermes_cli.profiles.resolve_profile_env",
+        lambda name: str(profile_home) if name == "developer-fixture" else str(grant_board["tmp"] / name),
+    )
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+    actor = Principal(
+        "owner",
+        str(profile_home),
+        frozenset({"session:create"}),
+        "transport",
+    )
+    connection = SimpleNamespace(
+        authority=SimpleNamespace(profile_id=str(profile_home)),
+        actor=actor,
+        native_owner=True,
+    )
+    params = {
+        "board": "default",
+        "db": str(grant_board["db"]),
+        "task_id": task.id,
+        "run_id": task.current_run_id,
+        "claim_lock": task.claim_lock,
+        "execution_grant": receipt,
+    }
+    policy, _private = build_kanban_policy(
+        connection,
+        params,
+        {
+            "model": {
+                "default": "fixture-developer",
+                "provider": "fixture-provider",
+            },
+            "platform_toolsets": {"cli": ["terminal", "file"]},
+            "agent": {"coding_context": "focus"},
+        },
+    )
+    context = json.loads(policy.kanban_json)
+    assert policy.model == "fixture-developer"
+    assert context["execution_grant"] == receipt
+    assert context["execution_allowed_source_paths"] == [
+        "src/fixture.py",
+        "tests/test_fixture.py",
+    ]
+    assert "TaskExecutionGrantV1 source boundary" in context["context"]
+    assert "`src/fixture.py`" in context["context"]
+
+    session_id = "grant-owner-session"
+    with closing(SessionDB(grant_board["tmp"] / "owner-state.db")) as owner_db:
+        owner_db.create_session(
+            session_id,
+            "kanban",
+            chat_id="local-grant-owner",
+            profile_name=str(profile_home),
+        )
+        owner_db._execute_write(
+            lambda conn: conn.execute(
+                "INSERT INTO state_meta(key, value) VALUES (?, ?)",
+                (
+                    POLICY_PREFIX + session_id,
+                    json.dumps(
+                        {
+                            "session_id": session_id,
+                            "profile_id": str(profile_home),
+                            "request_id": "kanban:grant-owner",
+                            "policy": asdict(policy),
+                        },
+                        sort_keys=True,
+                    ),
+                ),
+            )
+        )
+        authority = SimpleNamespace(
+            db=owner_db,
+            profile_id=str(profile_home),
+            sessions={},
+        )
+        check_board_execution(authority, SimpleNamespace(session_id=session_id))
+        with kbc.connect_closing() as conn, kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET title = 'persisted owner drift' WHERE id = ?",
+                (task.id,),
+            )
+        from hermes_state_runtime import RuntimeStoreError
+
+        with pytest.raises(RuntimeStoreError, match="unknown_execution"):
+            check_board_execution(authority, SimpleNamespace(session_id=session_id))

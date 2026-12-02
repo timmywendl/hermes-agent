@@ -16,16 +16,127 @@ import subprocess
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional
 from typing import TYPE_CHECKING
 import contextlib
 
 from hermes_cli.worktree_ops import release_lsp_clients
+from toolsets import get_toolset_names
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
 
 _REMOVABLE_KINDS = ("scratch", "worktree")
+_KNOWN_TOOLSET_NAMES = frozenset(name.casefold() for name in get_toolset_names())
+
+
+def _resolve_project_link(
+    conn: sqlite3.Connection,
+    project_id: Optional[str],
+    project_source_task_id: Optional[str],
+    workspace_kind: str,
+    workspace_path: Optional[str],
+) -> tuple[Optional[str], Any, Optional[str], str]:
+    """Resolve a create-task project link and its eventual worktree repo."""
+    project_id = (str(project_id).strip() or None) if project_id is not None else None
+    if not project_id:
+        return None, None, None, workspace_kind
+    from hermes_cli import projects_db as pdb
+
+    project_repo: Optional[str] = None
+    try:
+        with pdb.connect_closing() as project_conn:
+            project_obj = pdb.get_project(project_conn, project_id)
+    except Exception:
+        project_obj = None
+    if project_obj is None and project_source_task_id:
+        project_obj, project_repo = _project_from_source_task(
+            conn, pdb, project_id, str(project_source_task_id),
+        )
+        if project_obj is not None and workspace_kind == "scratch":
+            workspace_kind = "worktree"
+    if project_obj is None:
+        return None, None, None, workspace_kind
+    if workspace_kind == "scratch" and project_obj.primary_path:
+        workspace_kind = "worktree"
+    if workspace_kind == "worktree" and workspace_path is None and project_obj.primary_path:
+        project_repo = str(project_obj.primary_path)
+    return project_obj.id, project_obj, project_repo, workspace_kind
+
+
+def _project_from_source_task(
+    conn: sqlite3.Connection, pdb: Any, project_id: str, source_task_id: str,
+) -> tuple[Any, Optional[str]]:
+    """Recover project identity from a canonical project-linked source Task."""
+    source_task = _kb.get_task(conn, source_task_id)
+    if not (
+        source_task is not None
+        and source_task.project_id == project_id
+        and source_task.workspace_kind == "worktree"
+        and source_task.workspace_path
+    ):
+        return None, None
+    source_path = Path(source_task.workspace_path)
+    if not (
+        source_path.is_absolute()
+        and source_path.name == source_task.id
+        and source_path.parent.name == ".worktrees"
+    ):
+        return None, None
+    project_slug = None
+    if source_task.branch_name:
+        prefix, separator, leaf = source_task.branch_name.partition("/")
+        if separator and (leaf == source_task.id or leaf.startswith(f"{source_task.id}-")):
+            with contextlib.suppress(ValueError):
+                project_slug = pdb.normalize_slug(prefix)
+    if project_slug is None:
+        with contextlib.suppress(ValueError):
+            project_slug = pdb.normalize_slug(project_id)
+    if not project_slug:
+        return None, None
+    project_repo = str(source_path.parent.parent)
+    project_obj = pdb.Project(
+        id=project_id,
+        slug=project_slug,
+        name=project_slug,
+        created_at=0,
+        primary_path=project_repo,
+    )
+    return project_obj, project_repo
+
+
+def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str]]:
+    """Strip/dedupe skills while rejecting comma joins and toolset names."""
+    if skills is None:
+        return None
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    toolset_typos: list[str] = []
+    for skill in skills:
+        name = str(skill).strip() if skill else ""
+        if not name:
+            continue
+        if "," in name:
+            raise ValueError(
+                f"skill name cannot contain comma: {name!r} "
+                f"(pass a list of separate names instead of a comma-joined string)"
+            )
+        if name.casefold() in _KNOWN_TOOLSET_NAMES:
+            toolset_typos.append(name)
+        elif name not in seen:
+            seen.add(name)
+            cleaned.append(name)
+    if toolset_typos:
+        quoted = ", ".join(repr(name) for name in toolset_typos)
+        noun = "is a toolset name" if len(toolset_typos) == 1 else "are toolset names"
+        raise ValueError(
+            f"{quoted} {noun}, not skill name(s). "
+            "Put toolsets in the assignee profile's `toolsets:` config "
+            "instead of per-task skills. Skills are named skill bundles "
+            "(e.g. `blogwatcher`, `github-code-review`); toolsets are runtime "
+            "capabilities (e.g. `web`, `browser`, `terminal`)."
+        )
+    return cleaned
 
 
 def _path_key(path: Path | str | None) -> str:

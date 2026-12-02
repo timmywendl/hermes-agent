@@ -126,6 +126,15 @@ def _check(cond: Any, message: str) -> None:
         raise _Reject(message)
 
 
+def _require_board_execution(operation: str) -> None:
+    from hermes_cli.kanban_db_dispatch import (
+        BOARD_EXECUTION_ENABLED,
+        BOARD_EXECUTION_PAUSE_REASON,
+    )
+
+    _check(BOARD_EXECUTION_ENABLED, f"{operation} refused: {BOARD_EXECUTION_PAUSE_REASON}")
+
+
 # Keys a handler reads that its LLM-facing schema deliberately does not declare:
 # ``session_id`` is provenance stamped by internal callers (31fe2290393), ``project_id``
 # the pre-``project`` alias still honoured by ``_handle_create`` (e7811345c17).
@@ -1265,6 +1274,7 @@ def _handle_unblock(args: dict, **kw) -> str:
     """Transition a blocked task to ready, or todo while parents remain open."""
     _reject_delegated_child_mutation("kanban_unblock")
     _require_orchestrator_tool("kanban_unblock")
+    _require_board_execution("kanban_unblock")
     tid = args.get("task_id")
     _check(tid, "task_id is required")
     tid = str(tid)

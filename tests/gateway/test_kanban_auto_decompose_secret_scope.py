@@ -22,9 +22,11 @@ def _dispatcher():
 
 def test_auto_decompose_tick_reads_launch_profile_secrets_under_multiplex(monkeypatch, tmp_path):
     import hermes_cli
+    from hermes_cli import kanban_db_dispatch as kbd
 
     (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=launch-profile-key\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", True)
     monkeypatch.setattr(kwd, "_board_slugs", lambda kb: ["default"])
 
     seen = {}
@@ -47,3 +49,15 @@ def test_auto_decompose_tick_reads_launch_profile_secrets_under_multiplex(monkey
     assert decomposed == 1
     assert seen["value"] == "launch-profile-key"
     assert ss.current_secret_scope() is None
+
+
+def test_board_pause_refuses_auto_decompose_before_auxiliary_resolution(monkeypatch):
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", False)
+    monkeypatch.setattr(
+        kwd,
+        "_default_profile_secret_scope",
+        lambda: (_ for _ in ()).throw(AssertionError("secret/model path reached")),
+    )
+    assert _dispatcher().auto_decompose_tick(5) == 0

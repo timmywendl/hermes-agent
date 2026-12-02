@@ -752,6 +752,8 @@ def _cmd_unlink(args: argparse.Namespace) -> int:
 
 
 def _cmd_claim(args: argparse.Namespace) -> int:
+    if not kbd.BOARD_EXECUTION_ENABLED:
+        return _err(f"cannot claim {args.task_id}: {kbd.BOARD_EXECUTION_PAUSE_REASON}")
     with kbc.connect_closing() as conn:
         task = kb.claim_task(conn, args.task_id, ttl_seconds=args.ttl)
         if task is None:
@@ -1043,6 +1045,8 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
 def _cmd_unblock(args: argparse.Namespace) -> int:
     if os.environ.get("HERMES_KANBAN_TASK"):
         return _err("kanban unblock is orchestrator-only; workers must hand off their assigned task")
+    if not kbd.BOARD_EXECUTION_ENABLED:
+        return _err(f"kanban unblock refused: {kbd.BOARD_EXECUTION_PAUSE_REASON}")
     ids, rc = _require_ids(args)
     if rc:
         return rc
@@ -1235,6 +1239,8 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     # Dedupe while preserving order; positional task_id always first.
     ids = list(dict.fromkeys(_bulk_ids(args)))
     dry_run = bool(args.dry_run)
+    if not dry_run and not kbd.BOARD_EXECUTION_ENABLED:
+        return _err(f"kanban promote refused: {kbd.BOARD_EXECUTION_PAUSE_REASON}")
 
     results: list[dict[str, object]] = []
     with kbc.connect_closing() as conn:

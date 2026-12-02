@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import signal
@@ -1924,6 +1925,7 @@ def dispatch_once(
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
     target_task_id: Optional[str] = None,
+    execution_grant: Optional[dict[str, str]] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -1933,11 +1935,30 @@ def dispatch_once(
     ``skipped_locked=True`` and writes nothing; the lock is keyed on the
     resolved DB path so unrelated boards tick in parallel.
     """
-    if not BOARD_EXECUTION_ENABLED:
+    if not BOARD_EXECUTION_ENABLED and execution_grant is None:
         _kb._log.info("kanban dispatcher: %s", BOARD_EXECUTION_PAUSE_REASON)
         return DispatchResult(disabled=BOARD_EXECUTION_PAUSE_REASON)
+    if execution_grant is not None and (target_task_id is None or dry_run):
+        raise ValueError("TaskExecutionGrantV1 requires one exact non-dry-run target dispatch")
+    if execution_grant is not None and BOARD_EXECUTION_ENABLED:
+        raise ValueError("TaskExecutionGrantV1 is only valid while the global D gate is closed")
 
     def _locked_tick() -> DispatchResult:
+        if execution_grant is not None:
+            from hermes_cli import kanban_execution_grant as keg
+
+            return keg.dispatch_granted_target(
+                conn,
+                target_task_id,
+                execution_grant=execution_grant,
+                spawn_fn=spawn_fn,
+                ttl_seconds=ttl_seconds,
+                board=board,
+                failure_limit=failure_limit,
+                max_spawn=max_spawn,
+                max_in_progress=max_in_progress,
+                max_in_progress_per_profile=max_in_progress_per_profile,
+            )
         if target_task_id is not None:
             return _dispatch_one_target(conn, target_task_id, spawn_fn=spawn_fn,
                                         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
@@ -2015,19 +2036,6 @@ def _dispatch_one_target(conn, task_id, *, spawn_fn, dry_run, ttl_seconds, board
                         failure_limit=failure_limit, spawn_fn=spawn_fn,
                         per_profile_cap=cap, per_profile_running=running, strict_dispatch=True)
     return result
-
-
-def _call_spawn_fn(spawn_fn: Callable[..., Optional[int]], task: Task, workspace: str, board: Optional[str], *, lane: str = "ready") -> Optional[int]:
-    """Back-compat: older spawn_fn signatures (and test stubs) accept only
-    ``(task, workspace)``; pass ``board`` only when the callable supports it."""
-    import inspect
-    if lane == "review":
-        task.skills = list(dict.fromkeys([*(task.skills or []), "sdlc-review"]))
-    try:
-        supports_board = "board" in inspect.signature(spawn_fn).parameters
-    except (TypeError, ValueError):
-        supports_board = False
-    return spawn_fn(task, workspace, board=board) if supports_board else spawn_fn(task, workspace)
 
 
 def _dispatch_lane_task(
@@ -2108,53 +2116,21 @@ def _dispatch_lane_task(
     claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, **claim_options)
     if claimed is None:
         return False
-    try:
-        resolved_branch_name = None
-        if claimed.workspace_kind == "worktree":
-            workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board, conn=conn)
-        else:
-            workspace = _kbw.resolve_workspace(claimed, board=board, conn=conn)
-    except Exception as exc:
-        if _record_task_failure(
-            conn, claimed.id, f"workspace: {exc}",
-            outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
-            expected_run_id=claimed.current_run_id, expected_claim_lock=claimed.claim_lock,
-        ):
-            result.auto_blocked.append(claimed.id)
-        return False
-    try:
-        with _kbw._workspace_claim_guard(conn, claimed, workspace, resolved_branch_name) as current:
-            if not current:
-                return False
-            pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board, lane=lane)
-            if pid:
-                _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
-        _kbw._maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
-        # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
-        if not strict_dispatch:
-            _kb._fire_worker_spawned_hook(conn, claimed, str(workspace), pid, board=board)
-        # consecutive_failures is deliberately NOT reset here: resetting on
-        # spawn would let a task that keeps timing out loop forever. Cleared
-        # only on successful completion (complete_task).
-        result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
-        _count_spawn(claimed.assignee)
-        return True
-    except Exception as exc:
-        from tools.process_registry import RestartSafeScopeUnavailable
+    from hermes_cli import kanban_db_dispatch_spawn as kbds
 
-        # The host refused the spawn (no restart-safe scope): nothing about the
-        # card ran, so it must not spend the card's retry budget (#114720).
-        infrastructure = isinstance(exc, RestartSafeScopeUnavailable)
-        if infrastructure:
-            _kb._log.warning("kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s", claimed.id, exc)
-        if _record_task_failure(
-            conn, claimed.id, str(exc),
-            outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
-            infrastructure=infrastructure,
-            expected_run_id=claimed.current_run_id, expected_claim_lock=claimed.claim_lock,
-        ):
-            result.auto_blocked.append(claimed.id)
-        return False
+    spawned = kbds.spawn_claimed_task(
+        conn,
+        claimed,
+        result,
+        lane=lane,
+        board=board,
+        failure_limit=failure_limit,
+        spawn_fn=spawn_fn,
+        strict_dispatch=strict_dispatch,
+    )
+    if spawned:
+        _count_spawn(claimed.assignee)
+    return spawned
 
 
 def _apply_default_assignee(
@@ -2789,12 +2765,22 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     ).argv
 
 
-def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -> Optional[int]:
+def _default_spawn(
+    task: Task,
+    workspace: str,
+    *,
+    board: Optional[str] = None,
+    execution_grant: Optional[dict[str, Any]] = None,
+) -> Optional[int]:
     """Launch the detached Board submitter and return its booked PID."""
-    if not BOARD_EXECUTION_ENABLED:
+    if not BOARD_EXECUTION_ENABLED and execution_grant is None:
         raise RuntimeError(BOARD_EXECUTION_PAUSE_REASON)
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")
+    if execution_grant is not None:
+        from hermes_cli import kanban_execution_grant as keg
+
+        keg.validate_spawn_receipt(_kb.kanban_db_path(board=board), execution_grant)
 
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
 
@@ -2865,6 +2851,12 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         env["HERMES_KANBAN_RUN_ID"] = str(task.current_run_id)
     if task.claim_lock:
         env["HERMES_KANBAN_CLAIM_LOCK"] = task.claim_lock
+    if execution_grant is not None:
+        env["HERMES_TASK_EXECUTION_GRANT"] = json.dumps(
+            execution_grant,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
     # Goal-loop mode (Ralph-style /goal judge loop in cli.py quiet-mode path).
     # Only set when enabled so non-goal tasks keep a clean env.
     if task.goal_mode:
@@ -2906,6 +2898,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     cmd = _restart_safe_worker_argv(task, cmd)
     from tools.process_registry import systemd_user_bus_env
     env = systemd_user_bus_env(env)
+    if execution_grant is not None:
+        keg.validate_spawn_receipt(_kb.kanban_db_path(board=board), execution_grant)
     log_f = _open_worker_log(task, board)
     try:
         proc = subprocess.Popen(

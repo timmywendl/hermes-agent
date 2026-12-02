@@ -120,6 +120,11 @@ def _require(getter: Callable, conn: sqlite3.Connection, ident, label: str):
     return obj
 
 
+def _require_board_execution_enabled(action: str) -> None:
+    if not kbd.BOARD_EXECUTION_ENABLED:
+        raise PermissionError(f"{action}: execution paused: {kbd.BOARD_EXECUTION_PAUSE_REASON}")
+
+
 def _run_aux(board: Optional[str], module: str, fn: str, task_id: str, author: Optional[str]) -> Any:
     """Run a slow auxiliary-LLM task helper (``hermes_cli.<module>.<fn>``) with the board pinned;
     the module is imported lazily so a missing aux client can't break plugin load."""
@@ -606,6 +611,8 @@ _STATUS_HANDLERS: dict[str, Any] = {
 def _apply_status(conn, task_id: str, s: str, p, unknown_detail: str) -> bool:
     """Dispatch a status verb; raises ``_StatusRejected`` (user-facing message)
     for ``running`` or an unknown status (``unknown_detail``)."""
+    if s in {"ready", "review", "running"}:
+        _require_board_execution_enabled("dashboard status transition")
     if s == "running":
         raise _StatusRejected(_RUNNING_DIRECT_MSG)
     handler = _STATUS_HANDLERS.get(s)
@@ -745,7 +752,12 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
     so attempt history isn't orphaned; the worker is killed only AFTER the txn commits."""
     terminations: list[tuple[Optional[int], Optional[str], Optional[int]]] = []
     effective_status = new_status
+    if new_status in {"ready", "review", "running"}:
+        _require_board_execution_enabled("dashboard status transition")
     with kanban_db.write_txn(conn):
+        from hermes_cli.kanban_execution_grant import assert_no_grant_sibling_mutation
+
+        assert_no_grant_sibling_mutation(conn, task_id, "dashboard status transition")
         prev = conn.execute(
             "SELECT status, current_run_id, worker_pid, claim_lock, worker_started_at FROM tasks WHERE id = ?",
             (task_id,)).fetchone()

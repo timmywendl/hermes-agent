@@ -1955,6 +1955,8 @@ def dispatch_once(
                 ttl_seconds=ttl_seconds,
                 board=board,
                 failure_limit=failure_limit,
+                stale_timeout_seconds=stale_timeout_seconds,
+                reconcile_orphans=reconcile_orphans,
                 max_spawn=max_spawn,
                 max_in_progress=max_in_progress,
                 max_in_progress_per_profile=max_in_progress_per_profile,

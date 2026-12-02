@@ -528,8 +528,18 @@ def test_grant_orders_developer_review_and_terminal_completion(grant_board):
         ).fetchone()[0] == 4
 
 
-def test_source_boundary_is_enforced_at_handoff_and_approval(grant_board):
+def test_source_boundary_is_enforced_at_handoff_and_approval(grant_board, monkeypatch):
+    from hermes_cli import kanban_db_workspace as kbw
+
     with kbc.connect_closing() as conn:
+        git_checks = []
+        original_git = kbw._git
+
+        def tracked_git(repo_root, *args, timeout):
+            git_checks.append((conn.in_transaction, timeout, args[0]))
+            return original_git(repo_root, *args, timeout=timeout)
+
+        monkeypatch.setattr(kbw, "_git", tracked_git)
         _grant, ref = _issue(conn, grant_board)
         developer, _developer_receipt = keg.consume_task_execution_grant(
             conn,
@@ -586,6 +596,9 @@ def test_source_boundary_is_enforced_at_handoff_and_approval(grant_board):
             expected_run_id=reviewer.current_run_id,
             expected_claim_lock=reviewer.claim_lock,
         )
+        assert (False, 30, "diff") in git_checks
+        assert (True, 5, "diff") in git_checks
+        assert not any(in_txn and timeout > 5 for in_txn, timeout, _command in git_checks)
 
 
 def test_live_completion_contract_transition_keeps_original_created_binding(
@@ -783,6 +796,66 @@ def test_orphaned_grant_run_writes_terminal_receipt(grant_board):
         ).fetchone()
         assert terminal is not None
         assert json.loads(terminal["payload"])["run_id"] == receipt["run_id"]
+        assert keg.active_task_execution_grant(conn) is None
+
+
+def test_exact_grant_dispatch_runs_failure_sweep_before_any_spawn(
+    grant_board,
+    monkeypatch,
+):
+    monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: lambda _name: True)
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET claim_lock = NULL, claim_expires = NULL WHERE id = ?",
+                (task.id,),
+            )
+
+        result = kbd.dispatch_once(
+            conn,
+            target_task_id=task.id,
+            execution_grant=ref,
+            spawn_fn=lambda *_args, **_kwargs: pytest.fail(
+                "terminal Grant spawned after failure sweep"
+            ),
+        )
+        assert result.reconciled_orphans == [task.id]
+        terminal = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
+            (task.id, keg.TERMINAL_EVENT),
+        ).fetchone()
+        assert json.loads(terminal["payload"])["run_id"] == receipt["run_id"]
+        assert keg.active_task_execution_grant(conn) is None
+
+
+def test_failure_settlement_survives_live_task_identity_drift(grant_board):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET title = ?, claim_lock = NULL, claim_expires = NULL "
+                "WHERE id = ?",
+                ("drifted before failure settlement", task.id),
+            )
+
+        assert kbd.reconcile_orphaned_running(conn) == [task.id]
+        run = conn.execute(
+            "SELECT outcome, ended_at FROM task_runs WHERE id = ?",
+            (receipt["run_id"],),
+        ).fetchone()
+        assert run["outcome"] == "reclaimed"
+        assert run["ended_at"] is not None
         assert keg.active_task_execution_grant(conn) is None
 
 

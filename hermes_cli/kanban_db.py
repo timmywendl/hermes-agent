@@ -2607,8 +2607,14 @@ def complete_task(
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
         return False
-    # Grant-owned attempts fail before acceptance or audit helpers can write.
-    _keg.validate_transition(conn, task_id, "complete", expected_run_id=expected_run_id)
+    # Full checkout/source verification runs before the writer transaction;
+    # the commit boundary below performs only a bounded changed-path CAS.
+    grant_transition_proof = _keg.prepare_transition(
+        conn,
+        task_id,
+        "complete",
+        expected_run_id=expected_run_id,
+    )
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
     verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
     _gate_empty_completion(conn, task_id, result=result, summary=summary)
@@ -2621,7 +2627,11 @@ def complete_task(
         return False
     with write_txn(conn):
         grant_receipt = _keg.validate_transition(
-            conn, task_id, "complete", expected_run_id=expected_run_id,
+            conn,
+            task_id,
+            "complete",
+            expected_run_id=expected_run_id,
+            source_boundary_proof=grant_transition_proof,
         )
         # Hard invariant even for human review approval: a parent may have
         # reopened while this task waited.
@@ -3258,6 +3268,22 @@ def request_review(
         return _ret(False, "publication handoff requires exact claimed Run, Draft URL and candidate HEAD")
     if wave2 is not None:
         reviewer = wave2["reviewer"]
+    reviewer_from_history = reviewer is None
+    if reviewer_from_history:
+        reviewer = prior_reviewer(conn, task_id)
+        if reviewer is False:
+            return _ret(
+                False, "re-review has no durable reviewer provenance (the latest "
+                "changes_requested event is missing or malformed); pass reviewer= explicitly",
+            )
+    reviewer = _canonical_assignee(reviewer)
+    grant_transition_proof = _keg.prepare_transition(
+        conn,
+        task_id,
+        "request_review",
+        expected_run_id=expected_run_id,
+        reviewer=reviewer,
+    )
     now = int(time.time())
     # Staged copies live outside the txn: a rollback after staging must not
     # leave orphans that make the retry stage ``name_1.ext`` beside them.
@@ -3283,21 +3309,15 @@ def request_review(
                     "(worker ownership) or force=True (explicit operator "
                     "override) instead of clearing the live run's claim",
                 )
-            if reviewer is None:
-                reviewer = prior_reviewer(conn, task_id)
-                if reviewer is False:
-                    return _ret(
-                        False, "re-review has no durable reviewer provenance (the "
-                        "latest changes_requested event is missing or "
-                        "malformed); pass reviewer= explicitly",
-                    )
-            reviewer = _canonical_assignee(reviewer)
+            if reviewer_from_history and prior_reviewer(conn, task_id) != reviewer:
+                return _ret(False, "reviewer provenance changed before commit")
             _keg.validate_transition(
                 conn,
                 task_id,
                 "request_review",
                 expected_run_id=expected_run_id,
                 reviewer=reviewer,
+                source_boundary_proof=grant_transition_proof,
             )
             # The actor is the run that did the work. ``assignee`` is the actor
             # only while a worker holds the card; on a never-claimed card it is

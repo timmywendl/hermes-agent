@@ -77,6 +77,14 @@ _RUN_RECEIPT_KEYS = {
     "claim_lock",
     "consumed_at",
 }
+_SOURCE_BOUNDARY_PROOF_KEYS = {
+    "grant_id",
+    "digest",
+    "task_id",
+    "operation",
+    "run_id",
+    "changed_paths",
+}
 _TASK_IDENTITY_COLUMNS = (
     "id",
     "title",
@@ -123,18 +131,40 @@ def dispatch_granted_target(
     ttl_seconds: Optional[int],
     board: Optional[str],
     failure_limit: int,
+    stale_timeout_seconds: int,
+    reconcile_orphans: bool,
     max_spawn: Optional[int],
     max_in_progress: Optional[int],
     max_in_progress_per_profile: Optional[int],
 ):
-    """Consume and launch one exact Grant phase under the existing dispatcher lock."""
+    """Sweep and launch one exact Grant phase under the dispatcher lock.
+
+    The global dispatcher is deliberately paused while a Grant is active, so
+    this exact-target path must also own the existing failure/reap phase.  It
+    never promotes or spawns siblings: ``recompute_ready`` is Grant-frozen and
+    only the exact target is consumed below.
+    """
     from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli import kanban_db_dispatch_spawn as kbds
 
-    result = kbd.DispatchResult()
     grant, phase = peek_next_phase(conn, execution_grant)
     if task_id != grant["task"]["id"]:
         raise TaskExecutionGrantError("target dispatch differs from the Grant Task")
+    result = kbd.DispatchResult()
+    kbd._run_reclaim_phase(
+        conn,
+        result,
+        stale_timeout_seconds=stale_timeout_seconds,
+        failure_limit=failure_limit,
+        reconcile_orphans=reconcile_orphans,
+        board=board,
+    )
+    # A failure sweep terminalizes the exact Grant in the same durable
+    # lifecycle transaction.  Return that evidence instead of trying to
+    # consume another phase from a terminal campaign.
+    if _terminal_exists(conn, execution_grant):
+        return result
+    grant, phase = peek_next_phase(conn, execution_grant)
     profile_exists = kbd._profile_exists_fn()
     if profile_exists is not None and not profile_exists(phase["assignee"]):
         result.skipped_nonspawnable.append(task_id)
@@ -784,24 +814,12 @@ def validate_run_receipt(
     require_current: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Verify issuance, Board, Task, phase, Run and claim identity."""
-    receipt = _validate_run_receipt_shape(receipt)
-    ref = {"grant_id": receipt["grant_id"], "digest": receipt["digest"]}
-    grant, _stored = _issued_record(conn, ref)
-    if grant["board"] != _main_db_identity(conn) or grant["task"]["id"] != receipt["task_id"]:
-        raise TaskExecutionGrantError("Grant Run belongs to another Board or Task")
+    receipt, ref, grant, phase = _validate_durable_run_receipt(conn, receipt)
     task_binding, _identity = _task_identity(conn, receipt["task_id"])
     if task_binding != grant["task"]:
         raise TaskExecutionGrantError("Grant Task identity drifted after consumption")
     if _terminal_exists(conn, ref):
         raise TaskExecutionGrantError("Grant Run is already terminal")
-    receipts = _consumption_rows(conn, receipt["task_id"], ref)
-    if receipt not in receipts:
-        raise TaskExecutionGrantError("Grant Run receipt is not in the durable ledger")
-    index = receipt["phase_index"]
-    if index >= len(grant["phases"]) or grant["phases"][index]["name"] != receipt["phase_name"]:
-        raise TaskExecutionGrantError("Grant Run phase identity mismatch")
-    if not (grant["issued_at"] <= receipt["consumed_at"] < grant["expires_at"]):
-        raise TaskExecutionGrantError("Grant was not live when the Run was consumed")
     task = conn.execute(
         "SELECT status, assignee, current_run_id, claim_lock, model_override, "
         "provider_override, reasoning_effort, max_runtime_seconds "
@@ -809,17 +827,9 @@ def validate_run_receipt(
         (receipt["task_id"],),
     ).fetchone()
     run = conn.execute(
-        "SELECT task_id, profile, status, claim_lock FROM task_runs WHERE id = ?",
+        "SELECT status FROM task_runs WHERE id = ?",
         (receipt["run_id"],),
     ).fetchone()
-    phase = grant["phases"][index]
-    if (
-        run is None
-        or run["task_id"] != receipt["task_id"]
-        or run["profile"] != phase["assignee"]
-        or run["claim_lock"] != receipt["claim_lock"]
-    ):
-        raise TaskExecutionGrantError("Grant Run row identity mismatch")
     if require_current and (
         task is None
         or task["status"] != "running"
@@ -836,6 +846,45 @@ def validate_run_receipt(
     return grant, phase
 
 
+def _validate_durable_run_receipt(
+    conn: sqlite3.Connection,
+    receipt: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, str], dict[str, Any], dict[str, Any]]:
+    """Verify immutable Grant/Board/consumption/Run identity.
+
+    Unlike :func:`validate_run_receipt`, this deliberately does not re-hash
+    the mutable live Task row.  Failure settlement uses this narrower proof so
+    Task drift cannot roll back the very run closure that records the drift as
+    a non-success terminal outcome.
+    """
+    receipt = _validate_run_receipt_shape(receipt)
+    ref = {"grant_id": receipt["grant_id"], "digest": receipt["digest"]}
+    grant, _stored = _issued_record(conn, ref)
+    if grant["board"] != _main_db_identity(conn) or grant["task"]["id"] != receipt["task_id"]:
+        raise TaskExecutionGrantError("Grant Run belongs to another Board or Task")
+    receipts = _consumption_rows(conn, receipt["task_id"], ref)
+    if receipt not in receipts:
+        raise TaskExecutionGrantError("Grant Run receipt is not in the durable ledger")
+    index = receipt["phase_index"]
+    if index >= len(grant["phases"]) or grant["phases"][index]["name"] != receipt["phase_name"]:
+        raise TaskExecutionGrantError("Grant Run phase identity mismatch")
+    if not (grant["issued_at"] <= receipt["consumed_at"] < grant["expires_at"]):
+        raise TaskExecutionGrantError("Grant was not live when the Run was consumed")
+    phase = grant["phases"][index]
+    run = conn.execute(
+        "SELECT task_id, profile, claim_lock FROM task_runs WHERE id = ?",
+        (receipt["run_id"],),
+    ).fetchone()
+    if (
+        run is None
+        or run["task_id"] != receipt["task_id"]
+        or run["profile"] != phase["assignee"]
+        or run["claim_lock"] != receipt["claim_lock"]
+    ):
+        raise TaskExecutionGrantError("Grant Run row identity mismatch")
+    return receipt, ref, grant, phase
+
+
 def validate_spawn_receipt(board_db: Path | str, receipt: dict[str, Any]) -> None:
     """Reopen the exact Board and revalidate a Run at a process-spawn boundary."""
     from hermes_cli.kanban_db_connect import connect_closing
@@ -844,16 +893,13 @@ def validate_spawn_receipt(board_db: Path | str, receipt: dict[str, Any]) -> Non
         validate_run_receipt(conn, receipt)
 
 
-def validate_source_boundary(
+def _source_boundary_paths(
     conn: sqlite3.Connection,
     grant: dict[str, Any],
+    *,
+    verify_checkout: bool,
+    timeout: int,
 ) -> tuple[str, ...]:
-    """Prove the admitted checkout only differs at exact Grant paths.
-
-    This is a transition boundary rather than a prompt convention: Developer
-    handoff and Reviewer approval both fail closed when Git identity cannot be
-    proven or any tracked/untracked deliverable lies outside the Grant.
-    """
     _validate_grant(grant)
     try:
         from hermes_cli import kanban_db_workspace as kbw
@@ -864,14 +910,15 @@ def validate_source_boundary(
         workspace = Path(admission["workspace_path"])
         if workspace.resolve(strict=True) != workspace:
             raise TaskExecutionGrantError("Grant workspace path identity drifted")
-        kbw._verify_admitted_checkout(workspace, admission, initial=False)
+        if verify_checkout:
+            kbw._verify_admitted_checkout(workspace, admission, initial=False)
         commands = (
             ("diff", "--name-only", "--no-renames", "-z", admission["base_commit"], "--"),
             ("ls-files", "--others", "--exclude-standard", "-z", "--"),
         )
         changed: set[str] = set()
         for args in commands:
-            result = kbw._git(workspace, *args, timeout=30)
+            result = kbw._git(workspace, *args, timeout=timeout)
             if result.returncode != 0 or not isinstance(result.stdout, str):
                 raise TaskExecutionGrantError("Grant source boundary Git inspection failed")
             changed.update(path for path in result.stdout.split("\0") if path)
@@ -888,15 +935,39 @@ def validate_source_boundary(
     return tuple(sorted(changed))
 
 
-def validate_transition(
+def validate_source_boundary(
+    conn: sqlite3.Connection,
+    grant: dict[str, Any],
+) -> tuple[str, ...]:
+    """Fully prove checkout identity and exact allowed changed paths.
+
+    Callers run this before opening the Board writer transaction.  The commit
+    boundary then repeats only the two bounded changed-path queries through
+    :func:`_revalidate_source_boundary`.
+    """
+    return _source_boundary_paths(conn, grant, verify_checkout=True, timeout=30)
+
+
+def _revalidate_source_boundary(
+    conn: sqlite3.Connection,
+    grant: dict[str, Any],
+    expected_paths: tuple[str, ...],
+) -> None:
+    """Cheap final filesystem CAS while the Board writer transaction is held."""
+    current = _source_boundary_paths(conn, grant, verify_checkout=False, timeout=5)
+    if current != expected_paths:
+        raise TaskExecutionGrantError("Grant source boundary changed before commit")
+
+
+def _transition_state(
     conn: sqlite3.Connection,
     task_id: str,
     operation: str,
     *,
     expected_run_id: Optional[int],
     reviewer: Optional[str] = None,
-) -> Optional[dict[str, Any]]:
-    """Enforce ordered lifecycle semantics when *task_id* is Grant-owned."""
+) -> Optional[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]:
+    """Return the exact receipt/Grant/phase after non-filesystem checks."""
     active = active_task_execution_grant(conn)
     if active is None:
         return None
@@ -918,14 +989,90 @@ def validate_transition(
         expected = grant["phases"][index + 1]
         if expected["lane"] != "review" or reviewer != expected["assignee"]:
             raise PermissionError("review handoff differs from the exact Grant Reviewer")
-        validate_source_boundary(conn, grant)
     elif operation == "complete":
         if index != len(grant["phases"]) - 1 or phase["lane"] != "review":
             raise PermissionError("TaskExecutionGrantV1 requires the independent Reviewer Run")
-        validate_source_boundary(conn, grant)
     elif operation == "request_changes":
         if index != len(grant["phases"]) - 1 or phase["lane"] != "review":
             raise PermissionError("only the exact Grant Reviewer may request changes")
+    return receipt, grant, phase
+
+
+def prepare_transition(
+    conn: sqlite3.Connection,
+    task_id: str,
+    operation: str,
+    *,
+    expected_run_id: Optional[int],
+    reviewer: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Build a full source proof before the lifecycle writer transaction."""
+    state = _transition_state(
+        conn,
+        task_id,
+        operation,
+        expected_run_id=expected_run_id,
+        reviewer=reviewer,
+    )
+    if state is None or operation not in {"request_review", "complete"}:
+        return None
+    receipt, grant, _phase = state
+    ref = grant_reference(grant)
+    return {
+        "grant_id": ref["grant_id"],
+        "digest": ref["digest"],
+        "task_id": task_id,
+        "operation": operation,
+        "run_id": receipt["run_id"],
+        "changed_paths": list(validate_source_boundary(conn, grant)),
+    }
+
+
+def validate_transition(
+    conn: sqlite3.Connection,
+    task_id: str,
+    operation: str,
+    *,
+    expected_run_id: Optional[int],
+    reviewer: Optional[str] = None,
+    source_boundary_proof: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Enforce ordered lifecycle semantics when *task_id* is Grant-owned."""
+    state = _transition_state(
+        conn,
+        task_id,
+        operation,
+        expected_run_id=expected_run_id,
+        reviewer=reviewer,
+    )
+    if state is None:
+        if source_boundary_proof is not None:
+            raise TaskExecutionGrantError("Grant transition lost its active authorization")
+        return None
+    receipt, grant, _phase = state
+    if operation in {"request_review", "complete"}:
+        if source_boundary_proof is None:
+            # Backward-compatible fail-closed path for internal callers that
+            # have not adopted the explicit preflight/commit proof split.
+            validate_source_boundary(conn, grant)
+        else:
+            if (
+                not isinstance(source_boundary_proof, dict)
+                or set(source_boundary_proof) != _SOURCE_BOUNDARY_PROOF_KEYS
+                or source_boundary_proof["grant_id"] != receipt["grant_id"]
+                or source_boundary_proof["digest"] != receipt["digest"]
+                or source_boundary_proof["task_id"] != task_id
+                or source_boundary_proof["operation"] != operation
+                or source_boundary_proof["run_id"] != receipt["run_id"]
+                or not isinstance(source_boundary_proof["changed_paths"], list)
+                or any(not isinstance(path, str) for path in source_boundary_proof["changed_paths"])
+            ):
+                raise TaskExecutionGrantError("Grant source boundary proof identity mismatch")
+            _revalidate_source_boundary(
+                conn,
+                grant,
+                tuple(source_boundary_proof["changed_paths"]),
+            )
     return receipt
 
 
@@ -977,5 +1124,8 @@ def mark_terminal_for_run(
     ref = {"grant_id": receipt["grant_id"], "digest": receipt["digest"]}
     if _terminal_exists(conn, ref):
         return False
-    validate_run_receipt(conn, receipt, require_current=False)
+    # Failure settlement must survive live Task-row drift.  Prove the durable
+    # Board, issuance, consumption and Run/claim tuple, then write the
+    # non-success terminal receipt without re-hashing the mutable Task row.
+    _validate_durable_run_receipt(conn, receipt)
     return mark_terminal(conn, receipt, outcome=outcome, detail=detail)

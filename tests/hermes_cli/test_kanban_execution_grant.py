@@ -706,6 +706,19 @@ def test_source_boundary_rejects_committed_path_hidden_from_worktree(grant_board
             keg.validate_source_boundary(conn, grant)
 
 
+def test_source_boundary_rejects_staged_path_hidden_from_worktree(grant_board):
+    with kbc.connect_closing() as conn:
+        grant, _ref = _issue(conn, grant_board)
+        workspace = _materialize_workspace(grant_board)
+        outside = workspace / "staged-outside.py"
+        outside.write_text("staged outside the Grant\n", encoding="utf-8")
+        _git(workspace, "add", "staged-outside.py")
+        outside.unlink()
+
+        with pytest.raises(keg.TaskExecutionGrantError, match="source boundary exceeded"):
+            keg.validate_source_boundary(conn, grant)
+
+
 @pytest.mark.parametrize(
     ("hide_flag", "restore_flag"),
     [

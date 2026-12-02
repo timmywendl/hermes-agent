@@ -1002,6 +1002,15 @@ def _source_boundary_paths(
                 "HEAD",
                 "--",
             ),
+            (
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "--cached",
+                admission["base_commit"],
+                "--",
+            ),
             ("diff", "--name-only", "--no-renames", "-z", admission["base_commit"], "--"),
             ("ls-files", "--others", "--exclude-standard", "-z", "--"),
         )

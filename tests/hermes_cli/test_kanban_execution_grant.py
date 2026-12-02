@@ -861,6 +861,13 @@ def test_wave2_handoff_contract_transition_keeps_reviewer_phase_consumable(
         assert acceptance_store._wave2_owner_binding(
             conn, reviewer.id, reviewer.current_run_id, admitted, owner,
         )
+        assert not acceptance_store._wave2_owner_binding(
+            conn,
+            reviewer.id,
+            reviewer.current_run_id,
+            (admitted[0], {}),
+            owner,
+        )
         assert acceptance_store.wave2_review_claim(
             conn,
             reviewer.id,
@@ -1805,3 +1812,75 @@ def test_committed_owner_replay_never_submits_different_work():
     ):
         with pytest.raises(RuntimeStoreError, match="unknown_execution"):
             _committed_admission_receipt(authority, drift, expected)
+
+
+@pytest.mark.asyncio
+async def test_owner_finish_recovery_accepts_exact_grant_request_identity(
+    grant_board,
+    monkeypatch,
+):
+    from hermes_cli import kanban_owner_recovery as recovery
+    from gateway.session_kanban import _kanban_request_id
+
+    observed = []
+    monkeypatch.setattr(recovery, "_matching_profile_home", lambda *_args: grant_board["tmp"])
+
+    def absent_owner(home):
+        observed.append(Path(home))
+        return SimpleNamespace(state="absent", endpoint=None)
+
+    monkeypatch.setattr("hermes_cli.gateway_runtime.discover_gateway_endpoint", absent_owner)
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        request = _kanban_request_id(
+            {
+                "board": kb.get_current_board(),
+                "task_id": task.id,
+                "run_id": task.current_run_id,
+                "execution_grant": receipt,
+            }
+        )
+        with kb.write_txn(conn):
+            kb._append_event(
+                conn,
+                task.id,
+                "owner_admitted",
+                {"session_id": "s", "request_id": request},
+                run_id=task.current_run_id,
+            )
+            kb._append_event(
+                conn,
+                task.id,
+                "owner_admission_bound",
+                {"session_id": "s", "request_id": request, "admission_id": "a"},
+                run_id=task.current_run_id,
+            )
+
+        result = await recovery._read_owner_finish(
+            conn,
+            task.id,
+            task.current_run_id,
+            profile_home=grant_board["tmp"],
+        )
+        assert result["receipt"] == "UNKNOWN"
+        assert observed == [grant_board["tmp"]]
+
+        with kb.write_txn(conn):
+            bad = request.replace(receipt["digest"], "0" * 64)
+            conn.execute(
+                "UPDATE task_events SET payload = json_set(payload, '$.request_id', ?) "
+                "WHERE task_id = ? AND run_id = ? AND kind IN ('owner_admitted', 'owner_admission_bound')",
+                (bad, task.id, task.current_run_id),
+            )
+        await recovery._read_owner_finish(
+            conn,
+            task.id,
+            task.current_run_id,
+            profile_home=grant_board["tmp"],
+        )
+        assert observed == [grant_board["tmp"]]

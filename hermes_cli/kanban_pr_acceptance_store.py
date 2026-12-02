@@ -350,6 +350,7 @@ def _wave2_owner_binding(conn, task_id, run_id, admitted, owner):
     import math
     from pathlib import Path
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_execution_grant as keg
     try:
         counts = dict(conn.execute("SELECT kind,count(*) FROM task_events WHERE task_id=? AND run_id=? "
                                    "AND kind IN ('owner_admitted','owner_admission_bound') GROUP BY kind",
@@ -365,8 +366,6 @@ def _wave2_owner_binding(conn, task_id, run_id, admitted, owner):
                 or request != 'kanban:' + json.dumps(identity, separators=(',', ':'))):
             return False
         if len(identity) == 6:
-            from hermes_cli import kanban_execution_grant as keg
-
             receipt = keg.run_receipt_for_task(conn, task_id, run_id)
             if (receipt is None
                     or identity[3:] != [receipt['grant_id'], receipt['digest'], receipt['phase_index']]):

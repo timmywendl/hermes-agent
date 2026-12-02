@@ -1,4 +1,5 @@
 """The canonical dispatcher speaks only the declared wire contract (``tui_gateway/contracts``)."""
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -142,3 +143,42 @@ async def test_finish_projection_is_authorized_and_requires_explicit_receipt(own
         assert denied['error']['data']['reason'] == 'permission_denied'
     finally:
         await foreign.close()
+
+
+def test_finish_projection_binds_exact_execution_grant_request(monkeypatch):
+    from gateway.session_controls import _kanban_finish_projection
+
+    grant = {
+        "grant_id": "stage-b-fixture-grant-0001",
+        "digest": "a" * 64,
+        "phase_index": 0,
+    }
+    context = {
+        "board": "owned",
+        "task_id": "t_exact",
+        "run_id": 7,
+        "claim_lock": "private",
+        "execution_grant": grant,
+    }
+    seen = {}
+    monkeypatch.setattr("hermes_state_local.local_receipt", lambda *_: {"policy": {}})
+    monkeypatch.setattr(
+        "gateway.session_policy.restore_policy",
+        lambda _: SimpleNamespace(source="kanban", kanban_json=json.dumps(context)),
+    )
+
+    def project(_db, **kwargs):
+        seen.update(kwargs)
+        return {"receipt": "UNKNOWN", "ack": "UNKNOWN", "physical_retirement": "UNKNOWN"}
+
+    monkeypatch.setattr("hermes_state_terminal.owner_finish_projection", project)
+    _kanban_finish_projection(
+        object(),
+        admission_id="a",
+        session_id="s",
+        profile_home="/fixture",
+    )
+    assert seen["expected_request_id"] == "kanban:" + json.dumps(
+        ["owned", "t_exact", 7, grant["grant_id"], grant["digest"], 0],
+        separators=(",", ":"),
+    )

@@ -95,9 +95,9 @@ def test_legacy_text_pk_tables_rebuilt_to_integer_autoincrement(tmp_path, monkey
         # Non-numeric legacy cursor ("e-1") casts to 0.
         assert conn.execute("SELECT last_event_id FROM kanban_notify_subs").fetchone()["last_event_id"] == 0
 
-        # Indexes restored, including idx_events_run (added by the additive pass).
+        # Indexes restored, including additive Grant/run lookups.
         indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-        for name in ("idx_events_task", "idx_events_run", "idx_comments_task",
+        for name in ("idx_events_task", "idx_events_run", "idx_events_kind", "idx_comments_task",
                      "idx_runs_task", "idx_runs_status", "idx_notify_task"):
             assert name in indexes
 

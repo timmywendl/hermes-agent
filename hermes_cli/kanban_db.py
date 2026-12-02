@@ -994,6 +994,7 @@ CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
 CREATE INDEX IF NOT EXISTS idx_links_parent          ON task_links(parent_id);
 CREATE INDEX IF NOT EXISTS idx_comments_task         ON task_comments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_events_kind           ON task_events(kind);
 CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
@@ -1792,9 +1793,21 @@ def _end_run(
     )
     conn.execute("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,))
     if outcome in _GRANT_FAILURE_OUTCOMES:
-        _keg.mark_terminal_for_run(
-            conn, task_id, run_id, outcome=outcome, detail=error or summary,
-        )
+        try:
+            _keg.mark_terminal_for_run(
+                conn, task_id, run_id, outcome=outcome, detail=error or summary,
+            )
+        except _keg.TaskExecutionGrantError as exc:
+            # A corrupt Grant ledger must not roll back the physical Run
+            # closure.  Preserve UNKNOWN evidence and leave the campaign
+            # fail-closed for explicit custody review.
+            _append_event(
+                conn,
+                task_id,
+                "task_execution_grant_settlement_unknown",
+                {"run_id": run_id, "outcome": outcome, "error": str(exc)},
+                run_id=run_id,
+            )
     return run_id
 
 
@@ -3850,6 +3863,7 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
     archived first so data loss takes two deliberate actions."""
     with write_txn(conn):
         _keg.assert_no_grant_sibling_mutation(conn, task_id, "delete_archived_task")
+        _keg.assert_no_grant_history_deletion(conn, task_id, "delete_archived_task")
         if _task_status(conn, task_id) != "archived":
             return False
         _delete_task_relations(conn, task_id)
@@ -3861,6 +3875,7 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """Hard-delete a task and its related rows in one txn; False when not found."""
     with write_txn(conn):
         _keg.assert_no_grant_sibling_mutation(conn, task_id, "delete_task")
+        _keg.assert_no_grant_history_deletion(conn, task_id, "delete_task")
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         if cur.rowcount != 1:
             return False

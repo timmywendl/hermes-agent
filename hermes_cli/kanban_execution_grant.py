@@ -198,11 +198,12 @@ def dispatch_granted_target(
         task_id=task_id,
         ttl_seconds=ttl_seconds,
     )
+    consumed_phase = grant["phases"][receipt["phase_index"]]
     kbds.spawn_claimed_task(
         conn,
         claimed,
         result,
-        lane=phase["lane"],
+        lane=consumed_phase["lane"],
         board=board,
         failure_limit=failure_limit,
         spawn_fn=spawn_fn,
@@ -306,6 +307,17 @@ def _task_identity(conn: sqlite3.Connection, task_id: str) -> tuple[dict[str, An
     return task_binding, identity
 
 
+def _canonical_phase_assignee(value: Any) -> str:
+    from hermes_cli.profiles import normalize_profile_name, validate_profile_name
+
+    try:
+        canonical = normalize_profile_name(value)
+        validate_profile_name(canonical)
+        return canonical
+    except ValueError as exc:
+        raise TaskExecutionGrantError("Grant phase assignee must be a valid profile") from exc
+
+
 def _validate_phase(phase: Any, expected_index: int) -> None:
     if not isinstance(phase, dict) or set(phase) != _PHASE_KEYS:
         raise TaskExecutionGrantError("Grant phase fields are invalid")
@@ -314,7 +326,9 @@ def _validate_phase(phase: Any, expected_index: int) -> None:
     expected = (("developer", "blocked"), ("reviewer", "review"))[expected_index]
     if (phase["name"], phase["lane"]) != expected:
         raise TaskExecutionGrantError("Grant phases must be developer/blocked then reviewer/review")
-    for key in ("assignee", "provider", "model"):
+    if phase["assignee"] != _canonical_phase_assignee(phase["assignee"]):
+        raise TaskExecutionGrantError("Grant phase assignee must be canonical")
+    for key in ("provider", "model"):
         if not isinstance(phase[key], str) or not phase[key].strip():
             raise TaskExecutionGrantError(f"Grant phase {key} must be a nonempty string")
     effort = phase["reasoning_effort"]
@@ -403,6 +417,10 @@ def build_task_execution_grant(
 ) -> dict[str, Any]:
     """Build, but do not issue, a Grant from the Board's current exact identity."""
     task, _identity = _task_identity(conn, task_id)
+    phase_rows = [dict(phase) for phase in phases]
+    for phase in phase_rows:
+        if "assignee" in phase:
+            phase["assignee"] = _canonical_phase_assignee(phase["assignee"])
     grant = {
         "version": GRANT_VERSION,
         "grant_id": grant_id,
@@ -410,7 +428,7 @@ def build_task_execution_grant(
         "expires_at": int(expires_at),
         "board": _main_db_identity(conn),
         "task": task,
-        "phases": [dict(phase) for phase in phases],
+        "phases": phase_rows,
         "allowed_source_paths": sorted(set(allowed_source_paths)),
         "max_runs": 2,
     }
@@ -652,7 +670,18 @@ def _phase_is_clear(
         return False
     pid = previous["worker_pid"]
     if pid is None:
-        return True
+        proof = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? "
+            "AND kind = 'terminal_worker_reaped' ORDER BY id DESC LIMIT 1",
+            (task_id, previous["id"]),
+        ).fetchone()
+        if proof is None:
+            return False
+        try:
+            payload = _json_object(proof["payload"], label="terminal worker retirement")
+        except TaskExecutionGrantError:
+            return False
+        return bool(payload.get("terminated") or payload.get("already_gone"))
     fingerprint = previous["worker_started_at"]
     if fingerprint is None:
         return False
@@ -1119,13 +1148,99 @@ def mark_terminal_for_run(
     if run_id is None:
         return False
     receipt = run_receipt_for_task(conn, task_id, run_id)
-    if receipt is None:
+    if receipt is not None:
+        ref = {"grant_id": receipt["grant_id"], "digest": receipt["digest"]}
+        if _terminal_exists(conn, ref):
+            return False
+        try:
+            # Failure settlement must survive live Task-row drift.  Prove the
+            # durable Board, issuance, consumption and Run/claim tuple without
+            # re-hashing the mutable Task row.
+            _validate_durable_run_receipt(conn, receipt)
+        except TaskExecutionGrantError as exc:
+            return _terminalize_active_failure_unknown(
+                conn,
+                task_id,
+                run_id,
+                receipt=receipt,
+                outcome=outcome,
+                detail=detail,
+                integrity_error=exc,
+            )
+        return mark_terminal(conn, receipt, outcome=outcome, detail=detail)
+    return _terminalize_active_failure_unknown(
+        conn,
+        task_id,
+        run_id,
+        receipt=None,
+        outcome=outcome,
+        detail=detail,
+        integrity_error=TaskExecutionGrantError("Grant Run receipt is missing"),
+    )
+
+
+def _terminalize_active_failure_unknown(
+    conn: sqlite3.Connection,
+    task_id: str,
+    run_id: int,
+    *,
+    receipt: Optional[dict[str, Any]],
+    outcome: str,
+    detail: Optional[str],
+    integrity_error: TaskExecutionGrantError,
+) -> bool:
+    """Fail closed when failure settlement cannot prove the consumed receipt.
+
+    The active issuance and exact target are still durable authority.  Marking
+    that campaign terminal prevents a damaged receipt from reopening or
+    advancing the Board after the Run itself has already failed.
+    """
+    active = active_task_execution_grant(conn)
+    if active is None:
         return False
-    ref = {"grant_id": receipt["grant_id"], "digest": receipt["digest"]}
+    grant, ref = active
+    if grant["task"]["id"] != task_id:
+        return False
+    if receipt is not None and (
+        receipt["grant_id"] != ref["grant_id"] or receipt["digest"] != ref["digest"]
+    ):
+        integrity_error = TaskExecutionGrantError(
+            f"Grant Run receipt identity does not match the active issuance: {integrity_error}"
+        )
+        receipt = None
     if _terminal_exists(conn, ref):
         return False
-    # Failure settlement must survive live Task-row drift.  Prove the durable
-    # Board, issuance, consumption and Run/claim tuple, then write the
-    # non-success terminal receipt without re-hashing the mutable Task row.
-    _validate_durable_run_receipt(conn, receipt)
-    return mark_terminal(conn, receipt, outcome=outcome, detail=detail)
+    from hermes_cli import kanban_db as kb
+
+    kb._append_event(
+        conn,
+        task_id,
+        TERMINAL_EVENT,
+        {
+            "grant_id": ref["grant_id"],
+            "digest": ref["digest"],
+            "phase_index": receipt["phase_index"] if receipt is not None else -1,
+            "run_id": run_id,
+            "outcome": outcome,
+            "detail": detail,
+            "receipt_integrity": "unknown",
+            "integrity_error": str(integrity_error),
+        },
+        run_id=run_id,
+    )
+    return True
+
+
+def assert_no_grant_history_deletion(
+    conn: sqlite3.Connection,
+    task_id: str,
+    operation: str,
+) -> None:
+    """Preserve Board-scoped one-shot history after a Grant is terminal."""
+    if conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind IN (?, ?, ?) LIMIT 1",
+        (task_id, ISSUED_EVENT, CONSUMED_EVENT, TERMINAL_EVENT),
+    ).fetchone() is not None:
+        raise PermissionError(
+            f"{operation} refused: TaskExecutionGrantV1 history is immutable"
+        )

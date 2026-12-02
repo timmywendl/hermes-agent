@@ -167,6 +167,15 @@ def _issue(conn, board, *, now=None, expires_at=None):
     return grant, keg.issue_task_execution_grant(conn, grant, now=now)
 
 
+def _record_retired_fixture_worker(conn, run_id: int) -> None:
+    """Give the next phase positive, host-independent retirement evidence."""
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
+            (2_147_483_647, "fixture-retired-worker", run_id),
+        )
+
+
 def test_exact_grant_dispatch_consumes_once_and_binds_workspace(grant_board, monkeypatch):
     monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: lambda _name: True)
     monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: "normal")
@@ -480,6 +489,7 @@ def test_grant_orders_developer_review_and_terminal_completion(grant_board):
             (developer_receipt["run_id"],),
         ).fetchone()[0] == "review_requested"
 
+        _record_retired_fixture_worker(conn, developer_receipt["run_id"])
         reviewer, reviewer_receipt = keg.consume_task_execution_grant(
             conn,
             ref,
@@ -572,6 +582,7 @@ def test_source_boundary_is_enforced_at_handoff_and_approval(grant_board, monkey
             expected_run_id=developer.current_run_id,
             expected_claim_lock=developer.claim_lock,
         )
+        _record_retired_fixture_worker(conn, developer.current_run_id)
         reviewer, _reviewer_receipt = keg.consume_task_execution_grant(
             conn,
             ref,
@@ -627,6 +638,7 @@ def test_live_completion_contract_transition_keeps_original_created_binding(
             expected_run_id=developer.current_run_id,
             expected_claim_lock=developer.claim_lock,
         )
+        _record_retired_fixture_worker(conn, developer.current_run_id)
         reviewer, _reviewer_receipt = keg.consume_task_execution_grant(
             conn,
             ref,
@@ -699,6 +711,7 @@ def test_wave2_handoff_contract_transition_keeps_reviewer_phase_consumable(
             expected_claim_lock=developer.claim_lock,
         )
         assert kb.get_task(conn, developer.id).completion_contract == published
+        _record_retired_fixture_worker(conn, developer.current_run_id)
         reviewer, receipt = keg.consume_task_execution_grant(
             conn,
             ref,
@@ -723,6 +736,76 @@ def test_terminal_receipt_is_idempotent_for_competing_failure_settlement(grant_b
             "SELECT count(*) FROM task_events WHERE task_id = ? AND kind = ?",
             (task.id, keg.TERMINAL_EVENT),
         ).fetchone()[0] == 1
+
+
+def test_grant_phase_profiles_are_canonical_and_independent(grant_board):
+    with kbc.connect_closing() as conn:
+        phases = _phases()
+        phases[0]["assignee"] = " Developer-Fixture "
+        phases[1]["assignee"] = "REVIEWER-FIXTURE"
+        grant = keg.build_task_execution_grant(
+            conn,
+            task_id=grant_board["task_id"],
+            grant_id="stage-b-canonical-profile-0001",
+            issued_at=int(time.time()),
+            expires_at=int(time.time()) + 600,
+            phases=phases,
+            allowed_source_paths=["src/fixture.py"],
+        )
+        assert [phase["assignee"] for phase in grant["phases"]] == [
+            "developer-fixture",
+            "reviewer-fixture",
+        ]
+
+        same_profile = _phases()
+        same_profile[0]["assignee"] = "Developer-Fixture"
+        same_profile[1]["assignee"] = " developer-fixture "
+        with pytest.raises(keg.TaskExecutionGrantError, match="independent profiles"):
+            keg.build_task_execution_grant(
+                conn,
+                task_id=grant_board["task_id"],
+                grant_id="stage-b-canonical-profile-0002",
+                issued_at=int(time.time()),
+                expires_at=int(time.time()) + 600,
+                phases=same_profile,
+                allowed_source_paths=["src/fixture.py"],
+            )
+
+        grant["phases"][0]["assignee"] = "Developer-Fixture"
+        with pytest.raises(keg.TaskExecutionGrantError, match="assignee must be canonical"):
+            keg.grant_reference(grant)
+
+
+def test_reviewer_requires_positive_prior_process_retirement(grant_board):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        developer, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        _materialize_workspace(grant_board)
+        assert kb.request_review(
+            conn,
+            developer.id,
+            reviewer="reviewer-fixture",
+            summary="bounded candidate",
+            expected_run_id=developer.current_run_id,
+            expected_claim_lock=developer.claim_lock,
+        )
+        with pytest.raises(keg.TaskExecutionGrantError, match="not clear"):
+            keg.consume_task_execution_grant(
+                conn,
+                ref,
+                task_id=developer.id,
+            )
+        _record_retired_fixture_worker(conn, receipt["run_id"])
+        reviewer, reviewer_receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=developer.id,
+        )
+        assert reviewer.current_run_id == reviewer_receipt["run_id"]
 
 
 def test_reviewer_waits_for_exact_developer_process_retirement(grant_board, monkeypatch):
@@ -857,6 +940,107 @@ def test_failure_settlement_survives_live_task_identity_drift(grant_board):
         assert run["outcome"] == "reclaimed"
         assert run["ended_at"] is not None
         assert keg.active_task_execution_grant(conn) is None
+
+
+def test_failure_settlement_terminalizes_unknown_receipt_integrity(grant_board):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        with kb.write_txn(conn):
+            event = conn.execute(
+                "SELECT id, payload FROM task_events WHERE task_id = ? AND run_id = ? "
+                "AND kind = ?",
+                (task.id, receipt["run_id"], keg.CONSUMED_EVENT),
+            ).fetchone()
+            payload = json.loads(event["payload"])
+            payload["claim_lock"] = "tampered-receipt"
+            conn.execute(
+                "UPDATE task_events SET payload = ? WHERE id = ?",
+                (json.dumps(payload), event["id"]),
+            )
+            conn.execute(
+                "UPDATE tasks SET claim_lock = NULL, claim_expires = NULL WHERE id = ?",
+                (task.id,),
+            )
+
+        assert kbd.reconcile_orphaned_running(conn) == [task.id]
+        run = conn.execute(
+            "SELECT outcome, ended_at FROM task_runs WHERE id = ?",
+            (receipt["run_id"],),
+        ).fetchone()
+        assert run["outcome"] == "reclaimed" and run["ended_at"] is not None
+        terminal = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
+            (task.id, keg.TERMINAL_EVENT),
+        ).fetchone()
+        assert json.loads(terminal["payload"])["receipt_integrity"] == "unknown"
+        assert keg.active_task_execution_grant(conn) is None
+
+
+def test_failure_settlement_terminalizes_mismatched_receipt_identity(grant_board):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+        with kb.write_txn(conn):
+            event = conn.execute(
+                "SELECT id, payload FROM task_events WHERE task_id = ? AND run_id = ? "
+                "AND kind = ?",
+                (task.id, receipt["run_id"], keg.CONSUMED_EVENT),
+            ).fetchone()
+            payload = json.loads(event["payload"])
+            payload["digest"] = "f" * 64
+            conn.execute(
+                "UPDATE task_events SET payload = ? WHERE id = ?",
+                (json.dumps(payload), event["id"]),
+            )
+            conn.execute(
+                "UPDATE tasks SET claim_lock = NULL, claim_expires = NULL WHERE id = ?",
+                (task.id,),
+            )
+
+        assert kbd.reconcile_orphaned_running(conn) == [task.id]
+        run = conn.execute(
+            "SELECT outcome, ended_at FROM task_runs WHERE id = ?",
+            (receipt["run_id"],),
+        ).fetchone()
+        assert run["outcome"] == "reclaimed" and run["ended_at"] is not None
+        terminal = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
+            (task.id, keg.TERMINAL_EVENT),
+        ).fetchone()
+        payload = json.loads(terminal["payload"])
+        assert payload["receipt_integrity"] == "unknown"
+        assert payload["phase_index"] == -1
+        assert keg.active_task_execution_grant(conn) is None
+
+
+def test_terminal_grant_history_cannot_be_deleted_or_reissued(grant_board):
+    with kbc.connect_closing() as conn:
+        _grant, _ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            _ref,
+            task_id=grant_board["task_id"],
+        )
+        with kb.write_txn(conn):
+            assert keg.mark_terminal(conn, receipt, outcome="fixture_stop")
+        assert kb.archive_task(conn, task.id)
+        with pytest.raises(PermissionError, match="history is immutable"):
+            kb.delete_archived_task(conn, task.id)
+        with pytest.raises(PermissionError, match="history is immutable"):
+            kb.delete_task(conn, task.id)
+        assert conn.execute(
+            "SELECT count(*) FROM task_events WHERE task_id = ? AND kind = ?",
+            (task.id, keg.ISSUED_EVENT),
+        ).fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("failure", ["timed_out", "stale", "crashed", "claim_expired"])

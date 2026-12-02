@@ -16,6 +16,12 @@ def require_board_execution_enabled():
         raise RuntimeStoreError('board_execution_paused', detail=BOARD_EXECUTION_PAUSE_REASON)
 
 
+def _raise_invalid_kanban_claim(exc):
+    if isinstance(exc, RuntimeStoreError) and exc.reason == 'board_execution_paused':
+        raise exc
+    raise RuntimeStoreError('invalid_kanban_claim') from exc
+
+
 _BASE_KANBAN_PARAMS = frozenset({"board", "task_id", "run_id", "claim_lock"})
 
 
@@ -242,7 +248,7 @@ def build_kanban_policy(connection, params, config):
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
     except (ValueError, OSError, sqlite3.Error, TaskExecutionGrantError) as exc:
-        raise RuntimeStoreError('invalid_kanban_claim') from exc
+        _raise_invalid_kanban_claim(exc)
     cwd = task.workspace_path
     params_policy = {'source': 'cli', 'cwd': cwd}
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):

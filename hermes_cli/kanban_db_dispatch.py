@@ -541,11 +541,13 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
             "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?",
             (row["id"], pid, fingerprint),
         )
-        if alive:
-            _kb._append_event(
-                conn, row["task_id"], "terminal_worker_reaped",
-                {"pid": pid, "worker_started_at": fingerprint, **termination}, run_id=row["id"],
-            )
+        retirement = {
+            "pid": pid, "worker_started_at": fingerprint,
+            "already_gone": not alive, **(termination or {}),
+        }
+        _kb._append_event(
+            conn, row["task_id"], "terminal_worker_reaped", retirement, run_id=row["id"],
+        )
     if alive:
         reaped.append(row["task_id"])
 

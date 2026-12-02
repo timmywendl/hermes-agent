@@ -850,6 +850,44 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
         build_policy({'source': 'kanban', 'cwd': str(workspace)}, config)
 
 
+def test_build_kanban_policy_preserves_board_pause_reason(tmp_path, monkeypatch):
+    from contextlib import closing
+    from gateway.session_contract import Principal
+    from gateway.session_kanban import build_kanban_policy
+    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_state_runtime import RuntimeStoreError
+
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
+    monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda _name: str(tmp_path))
+    kb.create_board('paused')
+    monkeypatch.setattr(dispatch, 'BOARD_EXECUTION_ENABLED', True)
+    with closing(connect(board='paused')) as conn:
+        task_id = kb.create_task(
+            conn,
+            title='paused policy',
+            assignee='default',
+            workspace_kind='dir',
+            workspace_path=str(tmp_path),
+        )
+        kb.recompute_ready(conn)
+        task = kb.claim_task(conn, task_id)
+    monkeypatch.setattr(dispatch, 'BOARD_EXECUTION_ENABLED', False)
+    actor = Principal('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
+    connection = SimpleNamespace(authority=actor, actor=actor, native_owner=True)
+    params = {
+        'board': 'paused',
+        'task_id': task.id,
+        'run_id': task.current_run_id,
+        'claim_lock': task.claim_lock,
+    }
+    with pytest.raises(RuntimeStoreError, match='board_execution_paused'):
+        build_kanban_policy(connection, params, {'model': {'default': 'fixture'}})
+
+
 @pytest.mark.parametrize('mode', ['complete', 'timeout', 'rate_limit', 'billing', 'crash'])
 def test_real_dispatcher_lifecycle(tmp_path, mode):
     import os

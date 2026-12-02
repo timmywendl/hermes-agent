@@ -492,9 +492,28 @@ def guardian(owner_pid, owner_birth, command, witness_fd):
     shutdown = [False]
     def request_shutdown(*_args):
         shutdown[0] = True
-    signal.signal(signal.SIGUSR1, request_shutdown)
+    signal.signal(signal.SIGUSR1, request_shutdown)  # windows-footgun: ok — guardian is POSIX-only
     signal.signal(signal.SIGTERM, lambda *_args: None)
-    child = subprocess.Popen(command, close_fds=True)
+    # The owner may cancel acquisition before it has registered this guardian. Do not
+    # launch the worker until it has received the nonce-bound readiness and adopted us.
+    witness.sendall(b'R' + nonce)
+    witness.settimeout(.2)
+    start = b''
+    while not shutdown[0] and len(start) < 33:
+        try:
+            part = witness.recv(33 - len(start))
+            if not part:
+                return 1
+            start += part
+        except TimeoutError:
+            try:
+                if owner.create_time() != owner_birth or not owner.is_running() or os.getppid() != owner_pid:
+                    return 1
+            except psutil.Error:
+                return 1
+    if not shutdown[0] and start != b'G' + nonce:
+        return 1
+    child = subprocess.Popen(command, close_fds=True) if not shutdown[0] else None
     # Only the worker owns the framed stdio pipes; the guardian must not keep them open.
     for fd in (0, 1, 2):
         os.close(fd)
@@ -506,14 +525,14 @@ def guardian(owner_pid, owner_birth, command, witness_fd):
         except psutil.Error:
             break
         time.sleep(.2)
-    os.killpg(os.getpgrp(), signal.SIGTERM)
+    os.killpg(os.getpgrp(), signal.SIGTERM)  # windows-footgun: ok — guardian is POSIX-only
     time.sleep(2)
     try:
         witness.sendall(nonce)
     except OSError:
         pass  # owner loss still requires physical group termination
     witness.close()
-    os.killpg(os.getpgrp(), signal.SIGKILL)
+    os.killpg(os.getpgrp(), signal.SIGKILL)  # windows-footgun: ok — guardian is POSIX-only
     return 1
 
 

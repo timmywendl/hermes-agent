@@ -59,6 +59,8 @@ def _darwin_proc_info(pid):
 
 def _guardian_waitid(pid):
     """Observe a child without reaping; Darwin may report a stopped child first."""
+    if not all(hasattr(os, name) for name in ('waitid', 'P_PID', 'WEXITED', 'WNOHANG', 'WNOWAIT')):
+        raise ManagedExecutionUnknown('managed_guardian_wait_unsupported')
     for _ in range(4):
         try:
             result = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -93,12 +95,12 @@ class _GuardianPopen(subprocess.Popen):
     def _internal_poll(self, *args, **kwargs):
         # Popen's finalizer and subprocess._cleanup bypass poll(). Keep an UNKNOWN child
         # pinned in subprocess's existing active list rather than silently reaping it.
-        if getattr(self, '_hermes_guardian', False) and not getattr(self, '_guardian_proved', False):
+        if getattr(self, '_hermes_guardian', False) and not getattr(self, '_guardian_reap_allowed', False):
             return None
         return super()._internal_poll(*args, **kwargs)
 
     def poll(self):
-        if not getattr(self, '_hermes_guardian', False) or getattr(self, '_guardian_proved', False):
+        if not getattr(self, '_hermes_guardian', False) or getattr(self, '_guardian_reap_allowed', False):
             return super().poll()
         result = _guardian_waitid(self.pid)
         if result is None:
@@ -106,9 +108,84 @@ class _GuardianPopen(subprocess.Popen):
         return -result.si_status if result.si_code == os.CLD_KILLED else result.si_status
 
     def wait(self, timeout=None):
-        if getattr(self, '_hermes_guardian', False) and not getattr(self, '_guardian_proved', False):
+        if getattr(self, '_hermes_guardian', False) and not getattr(self, '_guardian_reap_allowed', False):
             raise ManagedExecutionUnknown('managed_guardian_reap_before_proof')
         return super().wait(timeout=timeout)
+
+
+def _guardian_read(witness, length):
+    value = b''
+    while len(value) < length:
+        part = witness.recv(length - len(value))
+        if not part:
+            raise ManagedExecutionUnknown('managed_guardian_handshake_unknown')
+        value += part
+    return value
+
+
+def _reap_observed_guardian(process, result):
+    """Reap exactly the child observed by WNOWAIT; this does not establish GROUP_CLEAN."""
+    if (result is None or result.si_pid != process.pid
+            or result.si_code not in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED)):
+        raise ManagedExecutionUnknown('managed_guardian_reap_unknown')
+    process._guardian_reap_allowed = True
+    try:
+        return process.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ManagedExecutionUnknown('managed_guardian_reap_unknown') from exc
+
+
+def _spawn_guardian(*args, **kwargs):
+    """Acquire a ready guardian, with its worker held until the owner adopts it."""
+    if not all(hasattr(os, name) for name in ('waitid', 'P_PID', 'WEXITED', 'WNOHANG', 'WNOWAIT')):
+        raise ManagedExecutionUnknown('managed_guardian_wait_unsupported')
+    owner, child = socket.socketpair()
+    nonce = os.urandom(32)
+    process = None
+    try:
+        process = _GuardianPopen([*args[0], str(child.fileno())], **kwargs, pass_fds=(child.fileno(),))
+        process._hermes_guardian = True
+        process._guardian_witness = owner
+        process._guardian_nonce = nonce
+        owner.settimeout(5)
+        owner.sendall(nonce)
+        if _guardian_read(owner, 33) != b'R' + nonce:
+            raise ManagedExecutionUnknown('managed_guardian_handshake_unknown')
+        info = _darwin_proc_info(process.pid)
+        if (info.pid != process.pid or info.pgid != process.pid or info.status not in (2, 3)
+                or os.getsid(process.pid) != process.pid or _guardian_waitid(process.pid) is not None):
+            raise ManagedExecutionUnknown('managed_guardian_identity_unknown')
+        process._guardian_identity = (info.pid, info.pgid, info.sec, info.usec)
+        owner.settimeout(None)
+        return process
+    except BaseException:
+        # No GO was sent, so no worker can exist. The unreaped direct-child PID
+        # pins the target while the partial guardian is killed and observed.
+        try:
+            if process is not None:
+                if _guardian_waitid(process.pid) is None:
+                    process.kill()
+                deadline = time.monotonic() + 5
+                result = _guardian_waitid(process.pid)
+                while result is None and time.monotonic() < deadline:
+                    time.sleep(.02)
+                    result = _guardian_waitid(process.pid)
+                _reap_observed_guardian(process, result)
+        finally:
+            if process is not None:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream is not None:
+                        stream.close()
+            owner.close()
+        raise
+    finally:
+        child.close()
+
+
+def _spawn_managed_process(*args, **kwargs):
+    if sys.platform == 'darwin':
+        return _spawn_guardian(*args, **kwargs)
+    return subprocess.Popen(*args, **kwargs)
 
 
 def managed_policy(authority, ref):
@@ -228,15 +305,13 @@ class ManagedWorker:
     def __init__(self, process):
         self.process = process
         self.guardian = bool(getattr(process, '_hermes_guardian', False))
-        self.guardian_birth = None
-        self.guardian_identity = None
+        self.guardian_identity = getattr(process, '_guardian_identity', None)
         self.group_retirement = 'UNKNOWN'
-        if self.guardian:
+        if self.guardian and self.guardian_identity is None:
             try:
                 info = _darwin_proc_info(process.pid)
                 if info.pgid == process.pid and info.status in (2, 3):
                     self.guardian_identity = (info.pid, info.pgid, info.sec, info.usec)
-                    self.guardian_birth = (info.sec, info.usec)
             except OSError:
                 pass
         self._close_lock = threading.Lock()
@@ -416,7 +491,7 @@ class ManagedWorker:
                     or info.status not in (2, 3)
                     or os.getsid(self.process.pid) != self.process.pid):
                 raise ManagedExecutionUnknown('managed_guardian_identity_unknown')
-            os.kill(self.process.pid, signal.SIGUSR1)
+            os.kill(self.process.pid, signal.SIGUSR1)  # windows-footgun: ok — guardian is Darwin-only
         except (OSError, ChildProcessError) as exc:
             raise ManagedExecutionUnknown('managed_guardian_identity_unknown') from exc
 
@@ -429,7 +504,7 @@ class ManagedWorker:
                 break
             time.sleep(.02)
         if (result is None or result.si_pid != self.process.pid or result.si_code != os.CLD_KILLED
-                or result.si_status != signal.SIGKILL):
+                or result.si_status != signal.SIGKILL):  # windows-footgun: ok — guardian is Darwin-only
             raise ManagedExecutionUnknown('managed_guardian_exit_unknown')
         witness = getattr(self.process, '_guardian_witness', None)
         nonce = getattr(self.process, '_guardian_nonce', None)
@@ -467,13 +542,10 @@ class ManagedWorker:
                     break
                 live = True
             if not live and previous == members:
-                self.process._guardian_proved = True
-                try:
-                    status = self.process.wait(timeout=2)
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    raise ManagedExecutionUnknown('managed_guardian_reap_unknown') from exc
-                if status != -signal.SIGKILL:
+                status = _reap_observed_guardian(self.process, result)
+                if status != -signal.SIGKILL:  # windows-footgun: ok — guardian is Darwin-only
                     raise ManagedExecutionUnknown('managed_guardian_reap_unknown')
+                self.process._guardian_proved = True
                 self.group_retirement = 'GROUP_CLEAN'
                 return
             previous = members
@@ -501,17 +573,23 @@ class ManagedWorker:
                 self._request_guardian_shutdown()
                 self._prove_guardian_cleanup()
             finally:
-                witness = getattr(self.process, '_guardian_witness', None)
                 try:
-                    if witness is not None:
-                        witness.close()
-                except OSError as exc:
-                    raise ManagedExecutionUnknown('managed_guardian_pipe_unknown') from exc
+                    # A dead guardian can be reaped even if physical group proof failed.
+                    # WNOWAIT first pins the direct child; UNKNOWN remains UNKNOWN.
+                    if not getattr(self.process, '_guardian_reap_allowed', False):
+                        result = _guardian_waitid(self.process.pid)
+                        if result is not None:
+                            _reap_observed_guardian(self.process, result)
                 finally:
                     try:
-                        self._close_pipes()
-                    except (OSError, ValueError) as exc:
-                        raise ManagedExecutionUnknown('managed_guardian_pipe_unknown') from exc
+                        witness = getattr(self.process, '_guardian_witness', None)
+                        if witness is not None:
+                            witness.close()
+                    finally:
+                        try:
+                            self._close_pipes()
+                        except (OSError, ValueError) as exc:
+                            raise ManagedExecutionUnknown('managed_guardian_pipe_unknown') from exc
             return
         if self.process.poll() is None:
             self._signal_worker(kill=False)
@@ -529,17 +607,23 @@ class ManagedWorker:
         self._close_pipes()
 
     def _close_pipes(self):
-        if self.writer.ident is not None:
-            self.writer.join(timeout=5)
-        self.process.stdin.close()
-        if self.reader is None:
-            self.process.stdout.close()
-        else:
-            self.reader.join(timeout=5)
-        if self.stderr_drain is not None:
-            self.stderr_drain.join(timeout=5)  # EOF once the child is gone; the thread closes it
-        elif self.process.stderr is not None:
-            self.process.stderr.close()
+        try:
+            if self.writer.ident is not None:
+                self.writer.join(timeout=5)
+        finally:
+            try:
+                self.process.stdin.close()
+            finally:
+                try:
+                    if self.reader is None:
+                        self.process.stdout.close()
+                    else:
+                        self.reader.join(timeout=5)
+                finally:
+                    if self.stderr_drain is not None:
+                        self.stderr_drain.join(timeout=5)
+                    elif self.process.stderr is not None:
+                        self.process.stderr.close()
 
 
 def interrupt_managed(authority, actor, ref, generation):
@@ -672,27 +756,7 @@ async def execute_managed(authority, ref, row, policy):
         def spawn(*args, **kwargs):
             # This callback runs in the acquisition thread, after all asynchronous preparation.
             check_board_execution(authority, ref, policy=policy)
-            if sys.platform != 'darwin':
-                return subprocess.Popen(*args, **kwargs)
-            owner, child = socket.socketpair()
-            nonce = os.urandom(32)
-            try:
-                command = [*args[0], str(child.fileno())]
-                process = _GuardianPopen(command, **kwargs, pass_fds=(child.fileno(),))
-                process._hermes_guardian = True
-                process._guardian_witness = owner
-                process._guardian_nonce = nonce
-                try:
-                    owner.sendall(nonce)
-                except OSError:
-                    # Keep ownership of the handle; normal supervision will report UNKNOWN.
-                    pass
-            except BaseException:
-                owner.close()
-                raise
-            finally:
-                child.close()
-            return process
+            return _spawn_managed_process(*args, **kwargs)
         command = [sys.executable, '-m', 'agent.managed_worker']
         if sys.platform == 'darwin':
             import psutil
@@ -704,19 +768,26 @@ async def execute_managed(authority, ref, row, policy):
         # acquire_process owns late-child cleanup; no bootstrap or reservation was sent.
         return _interrupted_before_bootstrap(authority, row)
     worker = ManagedWorker(process)
-    if log_path is not None:
-        worker.drain_stderr(log_path)
     workers = getattr(authority, '_managed_workers', None)
     if workers is None:
         workers = authority._managed_workers = {}
     workers[ref.session_id] = worker
     # A Stop acknowledged during the env/spawn awaits found no worker and was latched for this
     # generation; consume it in the same step that makes the worker reachable to interrupt_managed.
-    authority.adopt_agent(ref.session_id, row['generation'], worker)
     accepted = usage = None
     scope = None
     lost_recorded = False
+    logically_finished = False
     try:
+        if log_path is not None:
+            worker.drain_stderr(log_path)
+        authority.adopt_agent(ref.session_id, row['generation'], worker)
+        if worker.guardian:
+            # The ready guardian cannot launch its worker until the owner has
+            # registered and adopted it, including any already-latched Stop.
+            if worker.stop.is_set():
+                raise RuntimeStoreError('managed_worker_stopped')
+            await asyncio.to_thread(process._guardian_witness.sendall, b'G' + process._guardian_nonce)
         # The interpreter behind the handle introduces itself first; the owner verifies that
         # identity (alive, same birth, descends from the handle) before reserving for it.
         hello = await worker.next_frame(HELLO_SECONDS, ack=0)
@@ -767,6 +838,7 @@ async def execute_managed(authority, ref, row, policy):
                         await asyncio.to_thread(process.wait, 10)
                 # Like in-process execution, settlement belongs to the drain's stream lock.
                 authority.pending_results[row['admission_id']] = {'result': accepted, 'usage': usage}
+                logically_finished = True
                 return accepted['final_response']
             raise RuntimeStoreError('invalid_worker_frame')
     except (Exception, asyncio.CancelledError) as exc:
@@ -799,12 +871,23 @@ async def execute_managed(authority, ref, row, policy):
         raise ManagedExecutionUnknown('managed_worker_unknown') from exc
     finally:
         try:
-            await asyncio.to_thread(worker.close)
-        except ManagedExecutionUnknown:
-            authority.pending_results.pop(row['admission_id'], None)
-            if scope is not None and not lost_recorded:
-                from gateway.session_worker_reservation import lose_admission_worker
-                from gateway.session_runtime_workers import tracked_write
-                await tracked_write(authority, partial(lose_admission_worker, authority, row, scope))
-            raise
-        workers.pop(ref.session_id, None)
+            try:
+                await asyncio.to_thread(worker.close)
+            except (ManagedExecutionUnknown, OSError, ValueError):
+                if logically_finished or (scope is None and row['admission_id'] in authority.pending_results):
+                    import logging
+                    logging.getLogger(__name__).warning('Managed worker physical cleanup is unknown')
+                else:
+                    if scope is not None and not lost_recorded:
+                        from gateway.session_worker_reservation import lose_admission_worker
+                        from gateway.session_runtime_workers import tracked_write
+                        await tracked_write(authority, partial(lose_admission_worker, authority, row, scope))
+                    raise
+        finally:
+            workers.pop(ref.session_id, None)
+            live = authority.sessions.get(ref.session_id)
+            if live is not None:
+                with live.event_stream.lock:
+                    if authority.adopted.get(ref.session_id) == (row['generation'], worker):
+                        authority.adopted.pop(ref.session_id, None)
+                    live.controls.snapshot(ref.session_id, None)

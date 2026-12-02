@@ -298,3 +298,80 @@ def test_construct_inputs_follow_the_session_mode(tmp_path, monkeypatch):
                 {**empty, 'prefill_messages': ['x']}, []):
         with pytest.raises(ValueError):
             construct_kwargs({'policy': {'request_json': json.dumps({'construct_v1': bad})}})
+
+
+@pytest.mark.parametrize('finished', [False, True])
+def test_cleanup_unknown_preserves_only_durable_finished_result_and_unregisters(monkeypatch, finished):
+    from types import SimpleNamespace
+    from gateway import (session_context_refs, session_kanban, session_managed_worker as smw,
+                         session_managed_worker_log, session_runtime_workers,
+                         session_worker_spawn)
+    from gateway import run_turn_progress
+    from hermes_state_runtime import RuntimeStoreError
+
+    events = []
+    class Controls:
+        def snapshot(self, *args):
+            events.append(('snapshot', args))
+    class FakeWorker:
+        guardian = False
+        def __init__(self, _process):
+            self.stop = asyncio.Event()
+            self.worker = None
+            self.secrets = []
+            self.writer = SimpleNamespace(start=lambda: None)
+            self.frames = iter([{'type': 'hello'}, {'type': 'result', 'result': {'final_response': 'accepted'}},
+                                {'type': 'finished'}] if finished else
+                               [{'type': 'hello'}, {'type': 'result', 'result': {'final_response': 'accepted'}}])
+        async def next_frame(self, *_a, **_kw):
+            try:
+                return next(self.frames)
+            except StopIteration:
+                raise RuntimeStoreError('managed_worker_lost') from None
+        def send(self, frame):
+            events.append(('send', frame))
+        def close(self):
+            events.append(('close', None))
+            raise smw.ManagedExecutionUnknown('fixture_cleanup_unknown')
+    live = SimpleNamespace(event_stream=SimpleNamespace(lock=threading.RLock(), publish=lambda *_a, **_kw: None),
+                           controls=Controls())
+    authority = SimpleNamespace(profile_id='fixture', sessions={'s': live}, executing={'s': 3},
+                                pending_results={}, adopted={}, waiters={}, _publish_pending=lambda *_a: None)
+    def adopt(session_id, generation, worker):
+        authority.adopted[session_id] = (generation, worker)
+    authority.adopt_agent = adopt
+    row = {'admission_id': 'a', 'generation': 3, 'principal_id': 'p', 'payload': {'text': 'fixture'}}
+    ref = SimpleNamespace(session_id='s')
+    scope = {'pid': 42, 'birth': 1, 'secret': 'fixture'}
+    async def text(*_a):
+        return 'fixture', None
+    async def acquire(*_a, **_kw):
+        return SimpleNamespace(wait=lambda *_a, **_kw: 0)
+    async def tracked(_authority, write, **_kw):
+        if write.func.__name__ == 'reserve_admission_worker':
+            return scope
+        if write.func.__name__ == 'lose_admission_worker':
+            events.append(('lost', None))
+            return None
+        raise AssertionError('unexpected tracked write')
+    monkeypatch.setattr(session_kanban, 'check_board_execution', lambda *_a, **_kw: None)
+    monkeypatch.setattr(session_context_refs, 'managed_turn_text', text)
+    monkeypatch.setattr(session_worker_spawn, 'acquire_process', acquire)
+    monkeypatch.setattr(session_managed_worker_log, 'worker_log_path', lambda *_a: None)
+    monkeypatch.setattr(session_runtime_workers, 'tracked_write', tracked)
+    monkeypatch.setattr(run_turn_progress, 'publish_worker_tool_event', lambda *_a: False)
+    monkeypatch.setattr(smw, 'ManagedWorker', FakeWorker)
+    monkeypatch.setattr(smw, '_worker_env', lambda *_a: None)
+    monkeypatch.setattr(smw, '_bootstrap', lambda *_a: {'api_key': None})
+    if finished:
+        assert asyncio.run(smw.execute_managed(authority, ref, row, object())) == 'accepted'
+        assert authority.pending_results['a']['result']['final_response'] == 'accepted'
+        assert ('lost', None) not in events
+    else:
+        with pytest.raises(smw.ManagedExecutionUnknown):
+            asyncio.run(smw.execute_managed(authority, ref, row, object()))
+        assert 'a' not in authority.pending_results
+        assert events.count(('lost', None)) == 1
+    assert ('send', {'type': 'finish'}) in events
+    assert ('close', None) in events
+    assert not authority._managed_workers and not authority.adopted

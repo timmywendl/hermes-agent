@@ -1758,7 +1758,7 @@ def _append_event(
 # Deliberately allowlisted: a new outcome must not silently acquire terminal
 # Grant semantics. Unknown outcomes keep the campaign frozen for custody review.
 _GRANT_FAILURE_OUTCOMES = frozenset(
-    {"crashed", "rate_limited", "reclaimed", "stale", "timed_out"}
+    {"crashed", "gave_up", "rate_limited", "reclaimed", "stale", "timed_out"}
 )
 
 

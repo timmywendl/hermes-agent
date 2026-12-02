@@ -264,10 +264,12 @@ def build_kanban_policy(connection, params, config):
                 allowed = "\n".join(
                     f"- `{path}`" for path in execution_contract["allowed_source_paths"]
                 )
+                reviewer = execution_contract["phases"][1]["assignee"]
                 context += (
                     "\n## TaskExecutionGrantV1 source boundary\n"
                     "Only the following repository-relative source paths are authorized:\n"
                     f"{allowed}\n"
+                    f"The exact independent Reviewer is `{reviewer}`.\n"
                 )
             skills = list(task.skills or ())
             review = kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review'
@@ -302,6 +304,7 @@ def build_kanban_policy(connection, params, config):
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
     if execution_contract is not None:
         context["execution_allowed_source_paths"] = execution_contract["allowed_source_paths"]
+        context["execution_reviewer"] = execution_contract["phases"][1]["assignee"]
     context['db'] = str(path)
     if external_review:
         context['claude_review'] = config.get('kanban', {}).get('claude_review')
@@ -313,6 +316,20 @@ def build_kanban_policy(connection, params, config):
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
     return replace(policy, source='kanban', platform='cli', toolsets=tuple(sorted(set(policy.toolsets) | {'kanban'})),
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
+
+
+def _committed_admission_receipt(authority, committed, payload):
+    """Return one exact prior admission without submitting new work."""
+    if (
+        not isinstance(committed, dict)
+        or committed.get("intent") != "queue"
+        or committed.get("payload") != payload
+    ):
+        raise RuntimeStoreError("unknown_execution")
+    try:
+        return authority._receipt(committed)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise RuntimeStoreError("unknown_execution") from exc
 
 
 def _bind_owner_admission(conn, params, session_id, request_id, admission_id):
@@ -462,7 +479,17 @@ async def run_task(connection, params):
     payload: dict = {'text': f'work kanban task {params["task_id"]}'}
     if committed is None or 'finite' in committed['payload']:
         payload['finite'] = True
-    receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'))
+    if committed is None:
+        receipt = await authority.submit(
+            connection.actor,
+            Submission(request_id, ref, payload, 'queue'),
+        )
+    else:
+        # ``admit_claim`` already revalidated the exact durable Grant, marker,
+        # session and committed request.  Rehydrate its immutable receipt;
+        # submitting again would run the normal live-claim guard after the Run
+        # is terminal and, more importantly, is unnecessary new work.
+        receipt = _committed_admission_receipt(authority, committed, payload)
     if wave2:
         def bind_admission():
             with connect_closing(Path(context['db'])) as conn:

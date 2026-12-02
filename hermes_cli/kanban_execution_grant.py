@@ -1001,6 +1001,15 @@ def _source_boundary_paths(
         # This is the publishable-source CAS, not a filesystem sandbox: ignored
         # test/build artifacts cannot enter the candidate commit or its review.
         commands = (
+            (
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                admission["base_commit"],
+                "HEAD",
+                "--",
+            ),
             ("diff", "--name-only", "--no-renames", "-z", admission["base_commit"], "--"),
             ("ls-files", "--others", "--exclude-standard", "-z", "--"),
         )

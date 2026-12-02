@@ -383,7 +383,7 @@ def _wave2_owner_binding(conn, task_id, run_id, admitted, owner):
         return (isinstance(binding.get('admission_id'), str) and bool(binding['admission_id'])
                 and isinstance(binding.get('session_id'), str) and bool(binding['session_id'])
                 and all(binding.get(k) == marker.get(k) for k in ('session_id', 'request_id')))
-    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, keg.TaskExecutionGrantError):
         return False
 
 

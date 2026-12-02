@@ -677,6 +677,21 @@ def test_source_boundary_ignores_build_artifacts_but_rejects_untracked_source(gr
             keg.validate_source_boundary(conn, grant)
 
 
+def test_source_boundary_rejects_committed_path_hidden_from_worktree(grant_board):
+    with kbc.connect_closing() as conn:
+        grant, _ref = _issue(conn, grant_board)
+        workspace = _materialize_workspace(grant_board)
+        outside = workspace / "outside.py"
+        outside.write_text("committed outside the Grant\n", encoding="utf-8")
+        _git(workspace, "add", "outside.py")
+        _git(workspace, "commit", "-m", "unauthorized committed path")
+        _git(workspace, "rm", "--cached", "outside.py")
+        outside.unlink()
+
+        with pytest.raises(keg.TaskExecutionGrantError, match="source boundary exceeded"):
+            keg.validate_source_boundary(conn, grant)
+
+
 @pytest.mark.parametrize(
     ("hide_flag", "restore_flag"),
     [
@@ -852,6 +867,15 @@ def test_wave2_handoff_contract_transition_keeps_reviewer_phase_consumable(
             reviewer.current_run_id,
             reviewer.claim_lock,
         ) is not None
+        with kb.write_txn(conn):
+            assert keg.mark_terminal(conn, receipt, outcome="fixture_stop")
+        assert not acceptance_store._wave2_owner_binding(
+            conn,
+            reviewer.id,
+            reviewer.current_run_id,
+            admitted,
+            owner,
+        )
 
 
 def test_terminal_receipt_is_idempotent_for_competing_failure_settlement(grant_board):
@@ -1243,6 +1267,36 @@ def test_grant_run_failure_sweeps_write_terminal_receipt(
         assert keg.active_task_execution_grant(conn) is None
 
 
+def test_budget_exhaustion_gave_up_terminalizes_grant(grant_board):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(
+            conn,
+            ref,
+            task_id=grant_board["task_id"],
+        )
+
+        assert kbd._record_task_failure(
+            conn,
+            task.id,
+            "fixture budget exhausted",
+            outcome="timed_out",
+            release_claim=True,
+            end_run=True,
+            expected_run_id=task.current_run_id,
+            expected_claim_lock=task.claim_lock,
+        )
+        terminal = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
+            (task.id, keg.TERMINAL_EVENT),
+        ).fetchone()
+        assert terminal is not None
+        payload = json.loads(terminal["payload"])
+        assert payload["run_id"] == receipt["run_id"]
+        assert payload["outcome"] == "gave_up"
+        assert keg.active_task_execution_grant(conn) is None
+
+
 @pytest.mark.parametrize(
     ("column", "value", "error"),
     [
@@ -1599,8 +1653,10 @@ def test_owner_policy_binds_grant_source_and_profile_identity(grant_board, monke
         "src/fixture.py",
         "tests/test_fixture.py",
     ]
+    assert context["execution_reviewer"] == "reviewer-fixture"
     assert "TaskExecutionGrantV1 source boundary" in context["context"]
     assert "`src/fixture.py`" in context["context"]
+    assert "exact independent Reviewer is `reviewer-fixture`" in context["context"]
 
     session_id = "grant-owner-session"
     with closing(SessionDB(grant_board["tmp"] / "owner-state.db")) as owner_db:
@@ -1731,3 +1787,21 @@ def test_kanban_request_id_rejects_non_object_grant():
                 "execution_grant": ["not", "a", "receipt"],
             }
         )
+
+
+def test_committed_owner_replay_never_submits_different_work():
+    from gateway.session_kanban import _committed_admission_receipt
+    from hermes_state_runtime import RuntimeStoreError
+
+    expected = {"text": "work kanban task t_exact", "finite": True}
+    receipt = object()
+    authority = SimpleNamespace(_receipt=lambda row: receipt)
+    committed = {"intent": "queue", "payload": expected}
+    assert _committed_admission_receipt(authority, committed, expected) is receipt
+
+    for drift in (
+        {**committed, "intent": "steer"},
+        {**committed, "payload": {"text": "different work", "finite": True}},
+    ):
+        with pytest.raises(RuntimeStoreError, match="unknown_execution"):
+            _committed_admission_receipt(authority, drift, expected)

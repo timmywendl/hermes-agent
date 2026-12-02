@@ -4,6 +4,12 @@ import pytest
 import subprocess
 
 
+@pytest.fixture(autouse=True)
+def _retained_dispatch_engine(monkeypatch):
+    """Every spawn seam in this file is synthetic; keep legacy D explicit."""
+    monkeypatch.setattr("hermes_cli.kanban_db_dispatch.BOARD_EXECUTION_ENABLED", True)
+
+
 def _make_task(kb, *, assignee: str):
     return kb.Task(
         id="t_spawn_tools",

@@ -74,7 +74,7 @@ def _validate_policy_execution_grant(policy):
             grant, _phase = keg.validate_run_receipt(conn, receipt)
             if context.get("execution_allowed_source_paths") != grant["allowed_source_paths"]:
                 raise keg.TaskExecutionGrantError("Grant source boundary drifted")
-    except (KeyError, OSError, sqlite3.Error, keg.TaskExecutionGrantError) as exc:
+    except (KeyError, TypeError, OSError, sqlite3.Error, keg.TaskExecutionGrantError) as exc:
         raise RuntimeStoreError("unknown_execution") from exc
 
 

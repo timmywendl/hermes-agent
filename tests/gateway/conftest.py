@@ -755,9 +755,11 @@ def _retained_engine_unit_contracts(request, monkeypatch):
     execution internals. Production-default pause and non-Board controls use real receipts.
     """
     legacy = {
-        'test_session_kanban_run_off_loop.py', 'test_kanban_finite_admission.py',
+        'test_session_kanban.py', 'test_session_kanban_run_off_loop.py',
+        'test_kanban_finite_admission.py',
         'test_managed_spawn_cancellation.py', 'test_session_authority_cancel_settlement.py',
     }
-    if (request.path.name in legacy
+    if ((request.path.name in legacy
+            and request.node.name != 'test_board_pause_run_task_has_no_creation_resume_or_submission')
             or request.node.name == 'test_bypass_policy_routes_to_managed_worker_and_bootstrap_carries_flags'):
         monkeypatch.setattr('hermes_cli.kanban_db_dispatch.BOARD_EXECUTION_ENABLED', True)

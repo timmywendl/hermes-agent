@@ -9,6 +9,8 @@ same immutable receipt.
 There is deliberately no CLI or HTTP issuance surface here.  Source-only
 qualification uses disposable Boards and synthetic Grants.  A real Grant
 still requires a separate Human authorization and a trusted caller.
+Issuance is intentionally one-per-Board-history: every authorized campaign
+must use its own disposable Board instead of recycling a spent trust root.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import sqlite3
+import subprocess
 import time
 from typing import Any, Iterable, Optional
 
@@ -87,7 +90,6 @@ _TASK_IDENTITY_COLUMNS = (
     "tenant",
     "idempotency_key",
     "max_retries",
-    "completion_contract",
     "skills",
     "goal_mode",
     "goal_max_turns",
@@ -194,6 +196,8 @@ def _main_db_identity(conn: sqlite3.Connection) -> dict[str, Any]:
     try:
         rows = conn.execute("PRAGMA database_list").fetchall()
         raw = next(row[2] for row in rows if row[1] == "main")
+        if not raw:
+            raise ValueError("main database has no persistent path")
         path = Path(raw).resolve(strict=True)
         stat = path.stat()
     except (OSError, StopIteration, TypeError, ValueError, sqlite3.Error) as exc:
@@ -296,11 +300,11 @@ def _validate_allowed_paths(paths: Any) -> None:
     if paths != sorted(set(paths)):
         raise TaskExecutionGrantError("Grant allowed source paths must be sorted and unique")
     for raw in paths:
-        if not isinstance(raw, str) or not raw or raw.startswith(("/", "~")):
+        if not isinstance(raw, str) or not raw or raw.startswith(("/", "\\", "~")):
             raise TaskExecutionGrantError("Grant source paths must be nonempty repository-relative paths")
         posix = PurePosixPath(raw)
         windows = PureWindowsPath(raw)
-        if posix.is_absolute() or windows.is_absolute() or windows.drive:
+        if posix.is_absolute() or windows.is_absolute() or windows.drive or windows.root:
             raise TaskExecutionGrantError("Grant source paths must be repository-relative")
         parts = (*posix.parts, *windows.parts)
         if not parts or any(part in ("", ".", "..") for part in parts):
@@ -840,6 +844,50 @@ def validate_spawn_receipt(board_db: Path | str, receipt: dict[str, Any]) -> Non
         validate_run_receipt(conn, receipt)
 
 
+def validate_source_boundary(
+    conn: sqlite3.Connection,
+    grant: dict[str, Any],
+) -> tuple[str, ...]:
+    """Prove the admitted checkout only differs at exact Grant paths.
+
+    This is a transition boundary rather than a prompt convention: Developer
+    handoff and Reviewer approval both fail closed when Git identity cannot be
+    proven or any tracked/untracked deliverable lies outside the Grant.
+    """
+    _validate_grant(grant)
+    try:
+        from hermes_cli import kanban_db_workspace as kbw
+
+        admission = kbw._created_workspace_admission(conn, grant["task"]["id"])
+        if not isinstance(admission, dict):
+            raise TaskExecutionGrantError("Grant source boundary lacks workspace admission")
+        workspace = Path(admission["workspace_path"])
+        if workspace.resolve(strict=True) != workspace:
+            raise TaskExecutionGrantError("Grant workspace path identity drifted")
+        kbw._verify_admitted_checkout(workspace, admission, initial=False)
+        commands = (
+            ("diff", "--name-only", "--no-renames", "-z", admission["base_commit"], "--"),
+            ("ls-files", "--others", "--exclude-standard", "-z", "--"),
+        )
+        changed: set[str] = set()
+        for args in commands:
+            result = kbw._git(workspace, *args, timeout=30)
+            if result.returncode != 0 or not isinstance(result.stdout, str):
+                raise TaskExecutionGrantError("Grant source boundary Git inspection failed")
+            changed.update(path for path in result.stdout.split("\0") if path)
+    except TaskExecutionGrantError:
+        raise
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        raise TaskExecutionGrantError("Grant source boundary is UNKNOWN") from exc
+
+    allowed = set(grant["allowed_source_paths"])
+    outside = sorted(changed - allowed)
+    if outside:
+        detail = ", ".join(repr(path) for path in outside[:5])
+        raise TaskExecutionGrantError(f"Grant source boundary exceeded by {detail}")
+    return tuple(sorted(changed))
+
+
 def validate_transition(
     conn: sqlite3.Connection,
     task_id: str,
@@ -870,9 +918,11 @@ def validate_transition(
         expected = grant["phases"][index + 1]
         if expected["lane"] != "review" or reviewer != expected["assignee"]:
             raise PermissionError("review handoff differs from the exact Grant Reviewer")
+        validate_source_boundary(conn, grant)
     elif operation == "complete":
         if index != len(grant["phases"]) - 1 or phase["lane"] != "review":
             raise PermissionError("TaskExecutionGrantV1 requires the independent Reviewer Run")
+        validate_source_boundary(conn, grant)
     elif operation == "request_changes":
         if index != len(grant["phases"]) - 1 or phase["lane"] != "review":
             raise PermissionError("only the exact Grant Reviewer may request changes")
@@ -885,12 +935,12 @@ def mark_terminal(
     *,
     outcome: str,
     detail: Optional[str] = None,
-) -> None:
+) -> bool:
     """Close the exact Grant once; caller already holds the lifecycle transaction."""
     receipt = _validate_run_receipt_shape(receipt)
     ref = {"grant_id": receipt["grant_id"], "digest": receipt["digest"]}
     if _terminal_exists(conn, ref):
-        raise TaskExecutionGrantError("Grant already has a terminal receipt")
+        return False
     from hermes_cli import kanban_db as kb
 
     kb._append_event(
@@ -907,6 +957,7 @@ def mark_terminal(
         },
         run_id=receipt["run_id"],
     )
+    return True
 
 
 def mark_terminal_for_run(
@@ -923,6 +974,8 @@ def mark_terminal_for_run(
     receipt = run_receipt_for_task(conn, task_id, run_id)
     if receipt is None:
         return False
+    ref = {"grant_id": receipt["grant_id"], "digest": receipt["digest"]}
+    if _terminal_exists(conn, ref):
+        return False
     validate_run_receipt(conn, receipt, require_current=False)
-    mark_terminal(conn, receipt, outcome=outcome, detail=detail)
-    return True
+    return mark_terminal(conn, receipt, outcome=outcome, detail=detail)

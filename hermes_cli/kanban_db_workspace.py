@@ -1204,6 +1204,9 @@ def resolve_workspace(
 
 def _set_task_column(conn: sqlite3.Connection, task_id: str, column: str, value: str) -> None:
     with _kb.write_txn(conn):
+        from hermes_cli.kanban_execution_grant import assert_no_grant_sibling_mutation
+
+        assert_no_grant_sibling_mutation(conn, task_id, f"set_{column}")
         conn.execute(f"UPDATE tasks SET {column} = ? WHERE id = ?", (value, task_id))
 
 

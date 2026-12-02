@@ -1403,6 +1403,7 @@ def _set_task_override(
     """Per-task override write: refuse archived tasks, record ``event_kind``,
     then fire the task-updated observer AFTER commit (RFC #58548)."""
     with write_txn(conn):
+        _keg.assert_no_grant_sibling_mutation(conn, task_id, event_kind)
         status = _task_status(conn, task_id)
         if status is None:
             return False
@@ -1448,6 +1449,7 @@ def link_tasks(
         raise ValueError("a task cannot depend on itself")
     gated = False
     with write_txn(conn):
+        _keg.assert_no_grant_sibling_mutation(conn, child_id, "link_tasks")
         missing = _missing_task_ids(conn, [parent_id, child_id])
         if missing:
             raise ValueError(f"unknown task(s): {', '.join(missing)}")
@@ -1507,6 +1509,7 @@ def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
 
 def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
     with write_txn(conn):
+        _keg.assert_no_grant_sibling_mutation(conn, child_id, "unlink_tasks")
         cur = conn.execute(
             "DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (parent_id, child_id),
         )
@@ -3005,6 +3008,7 @@ def edit_task(
         if value is not None
     ]
     with write_txn(conn):
+        _keg.assert_no_grant_sibling_mutation(conn, task_id, "edit_task")
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
@@ -3720,6 +3724,7 @@ def specify_triage_task(
         raise ValueError("title cannot be blank")
     assignee = _canonical_assignee(assignee)
     with write_txn(conn):
+        _keg.assert_no_grant_sibling_mutation(conn, task_id, "specify_triage_task")
         existing = conn.execute(
             "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
             (task_id,),

@@ -678,6 +678,9 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
     """PATCH title/body phase: one UPDATE + ``edited`` event, then the post-commit observer
     (field names only — values never leave the DB via this payload)."""
     with kanban_db.write_txn(conn):
+        from hermes_cli.kanban_execution_grant import assert_no_grant_sibling_mutation
+
+        assert_no_grant_sibling_mutation(conn, task_id, "dashboard title/body edit")
         sets, vals = [], []
         if payload.title is not None:
             if not payload.title.strip():

@@ -118,3 +118,16 @@ def test_board_pause_refuses_dashboard_ready_transition_before_write(kanban_home
         with pytest.raises(PermissionError, match="execution paused"):
             module._set_status_direct(conn, tid, "ready")
         assert tuple(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()) == before
+
+
+def test_board_permission_refusal_is_an_explicit_http_conflict(client, monkeypatch):
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    tid = _make_task("paused-http")
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", False)
+    response = client.patch(
+        f"/api/plugins/kanban/tasks/{tid}",
+        json={"status": "ready"},
+    )
+    assert response.status_code == 409
+    assert "execution paused" in response.json()["detail"]

@@ -536,11 +536,13 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
         if not termination["terminated"]:
             return  # still alive: try again next tick
     with _kb.write_txn(conn):
-        conn.execute(
+        cleared = conn.execute(
             "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
             "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?",
             (row["id"], pid, fingerprint),
         )
+        if cleared.rowcount != 1:
+            return
         retirement = {
             "pid": pid, "worker_started_at": fingerprint,
             "already_gone": not alive, **(termination or {}),

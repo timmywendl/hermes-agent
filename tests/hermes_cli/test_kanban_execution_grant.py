@@ -362,6 +362,55 @@ def test_expiry_task_drift_and_board_copy_fail_before_run(grant_board):
             )
         assert copied_conn.execute("SELECT count(*) FROM task_runs").fetchone()[0] == 0
 
+
+def test_dispatch_observation_terminalizes_expired_unconsumed_grant(grant_board, monkeypatch):
+    now = int(time.time())
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board, now=now, expires_at=now + 1)
+        assert keg.active_task_execution_grant(conn, now=now + 2) is not None
+        monkeypatch.setattr(keg.time, "time", lambda: now + 2)
+        result = keg.dispatch_granted_target(
+            conn,
+            grant_board["task_id"],
+            execution_grant=ref,
+            spawn_fn=lambda *_args, **_kwargs: pytest.fail("expired Grant must not spawn"),
+            ttl_seconds=60,
+            board="default",
+            failure_limit=1,
+            stale_timeout_seconds=60,
+            reconcile_orphans=False,
+            max_spawn=1,
+            max_in_progress=1,
+            max_in_progress_per_profile=1,
+        )
+        assert result.spawned == []
+        terminal = conn.execute(
+            "SELECT payload, run_id FROM task_events WHERE task_id = ? AND kind = ?",
+            (grant_board["task_id"], keg.TERMINAL_EVENT),
+        ).fetchone()
+        assert terminal["run_id"] is None
+        assert json.loads(terminal["payload"])["outcome"] == "expired"
+        assert keg.active_task_execution_grant(conn, now=now + 2) is None
+
+
+@pytest.mark.parametrize("effort", ["HIGH", "not-a-real-effort"])
+def test_grant_rejects_noncanonical_or_unknown_reasoning_effort(grant_board, effort):
+    with kbc.connect_closing() as conn:
+        phases = _phases()
+        phases[0]["reasoning_effort"] = effort
+        now = int(time.time())
+        with pytest.raises(keg.TaskExecutionGrantError, match="reasoning_effort"):
+            keg.build_task_execution_grant(
+                conn,
+                task_id=grant_board["task_id"],
+                grant_id="stage-b-fixture-grant-invalid-effort",
+                issued_at=now,
+                expires_at=now + 600,
+                phases=phases,
+                allowed_source_paths=["src/fixture.py"],
+            )
+
+
 def test_board_inode_replacement_fails_before_run(grant_board):
     with kbc.connect_closing() as conn:
         _grant, ref = _issue(conn, grant_board)
@@ -612,6 +661,41 @@ def test_source_boundary_is_enforced_at_handoff_and_approval(grant_board, monkey
         assert not any(in_txn and timeout > 5 for in_txn, timeout, _command in git_checks)
 
 
+def test_source_boundary_rejects_ignored_untracked_path(grant_board):
+    with kbc.connect_closing() as conn:
+        grant, _ref = _issue(conn, grant_board)
+        workspace = _materialize_workspace(grant_board)
+        raw_exclude = Path(_git(workspace, "rev-parse", "--git-path", "info/exclude"))
+        exclude = raw_exclude if raw_exclude.is_absolute() else workspace / raw_exclude
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text("hidden.out\n", encoding="utf-8")
+        (workspace / "hidden.out").write_text("must remain visible\n", encoding="utf-8")
+        with pytest.raises(keg.TaskExecutionGrantError, match="source boundary exceeded"):
+            keg.validate_source_boundary(conn, grant)
+
+
+@pytest.mark.parametrize(
+    ("hide_flag", "restore_flag"),
+    [
+        ("--assume-unchanged", "--no-assume-unchanged"),
+        ("--skip-worktree", "--no-skip-worktree"),
+    ],
+)
+def test_source_boundary_rejects_hidden_tracked_index_state(
+    grant_board, hide_flag, restore_flag,
+):
+    with kbc.connect_closing() as conn:
+        grant, _ref = _issue(conn, grant_board)
+        workspace = _materialize_workspace(grant_board)
+        _git(workspace, "update-index", hide_flag, "README.md")
+        try:
+            (workspace / "README.md").write_text("hidden drift\n", encoding="utf-8")
+            with pytest.raises(keg.TaskExecutionGrantError, match="hidden Git index state"):
+                keg.validate_source_boundary(conn, grant)
+        finally:
+            _git(workspace, "update-index", restore_flag, "README.md")
+
+
 def test_live_completion_contract_transition_keeps_original_created_binding(
     grant_board, monkeypatch,
 ):
@@ -719,6 +803,52 @@ def test_wave2_handoff_contract_transition_keeps_reviewer_phase_consumable(
         )
         assert reviewer.current_run_id == receipt["run_id"]
         assert receipt["phase_name"] == "reviewer"
+        from gateway.session_kanban import _kanban_request_id
+
+        request = _kanban_request_id(
+            {
+                "board": "default",
+                "task_id": reviewer.id,
+                "run_id": reviewer.current_run_id,
+                "execution_grant": receipt,
+            }
+        )
+        marker = {
+            "session_id": "grant-review-owner",
+            "request_id": request,
+            "db": "/owner/session.db",
+            "pid": 123,
+            "birth": 42.0,
+        }
+        binding = {
+            "session_id": marker["session_id"],
+            "request_id": request,
+            "admission_id": "grant-review-admission",
+        }
+        with kb.write_txn(conn):
+            kb._append_event(
+                conn, reviewer.id, "owner_admitted", marker,
+                run_id=reviewer.current_run_id,
+            )
+            kb._append_event(
+                conn, reviewer.id, "owner_admission_bound", binding,
+                run_id=reviewer.current_run_id,
+            )
+        admitted = acceptance_store._wave2_event(
+            conn, reviewer.id, "owner_admitted", reviewer.current_run_id,
+        )
+        owner = acceptance_store._wave2_event(
+            conn, reviewer.id, "owner_admission_bound", reviewer.current_run_id,
+        )
+        assert acceptance_store._wave2_owner_binding(
+            conn, reviewer.id, reviewer.current_run_id, admitted, owner,
+        )
+        assert acceptance_store.wave2_review_claim(
+            conn,
+            reviewer.id,
+            reviewer.current_run_id,
+            reviewer.claim_lock,
+        ) is not None
 
 
 def test_terminal_receipt_is_idempotent_for_competing_failure_settlement(grant_board):

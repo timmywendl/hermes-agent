@@ -100,10 +100,13 @@ def _conn(board: Optional[str] = None):
 
 @contextmanager
 def _board_conn(board: Optional[str]) -> Iterator[tuple[Optional[str], sqlite3.Connection]]:
-    """Resolve the ``board`` query param, open a connection, close it on exit."""
+    """Resolve/open a Board and map its fail-closed mutation refusals to 409."""
     board = _resolve_board(board)
     with closing(_conn(board=board)) as conn:
-        yield board, conn
+        try:
+            yield board, conn
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _with_board_pinned(board: Optional[str], fn: Callable[[], Any]) -> Any:

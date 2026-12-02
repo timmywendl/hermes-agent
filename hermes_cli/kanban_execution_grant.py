@@ -15,6 +15,7 @@ must use its own disposable Board instead of recycling a spent trust root.
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -147,10 +148,12 @@ def dispatch_granted_target(
     from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli import kanban_db_dispatch_spawn as kbds
 
-    grant, phase = peek_next_phase(conn, execution_grant)
-    if task_id != grant["task"]["id"]:
-        raise TaskExecutionGrantError("target dispatch differs from the Grant Task")
     result = kbd.DispatchResult()
+    grant, stored_ref = _issued_record(conn, execution_grant)
+    if stored_ref != _validate_reference(execution_grant) or task_id != grant["task"]["id"]:
+        raise TaskExecutionGrantError("target dispatch differs from the Grant Task")
+    if grant["board"] != _main_db_identity(conn):
+        raise TaskExecutionGrantError("Grant Board identity drifted")
     kbd._run_reclaim_phase(
         conn,
         result,
@@ -164,6 +167,10 @@ def dispatch_granted_target(
     # consume another phase from a terminal campaign.
     if _terminal_exists(conn, execution_grant):
         return result
+    if settle_expired_task_execution_grant(conn, execution_grant, task_id=task_id):
+        return result
+    if int(time.time()) >= grant["expires_at"]:
+        return result  # the exact in-flight Run remains owned until lifecycle settlement
     grant, phase = peek_next_phase(conn, execution_grant)
     profile_exists = kbd._profile_exists_fn()
     if profile_exists is not None and not profile_exists(phase["assignee"]):
@@ -332,8 +339,14 @@ def _validate_phase(phase: Any, expected_index: int) -> None:
         if not isinstance(phase[key], str) or not phase[key].strip():
             raise TaskExecutionGrantError(f"Grant phase {key} must be a nonempty string")
     effort = phase["reasoning_effort"]
-    if effort is not None and (not isinstance(effort, str) or not effort.strip()):
-        raise TaskExecutionGrantError("Grant phase reasoning_effort must be null or nonempty")
+    from hermes_cli.kanban_db import normalize_reasoning_effort
+
+    try:
+        normalized_effort = normalize_reasoning_effort(effort)
+    except ValueError as exc:
+        raise TaskExecutionGrantError("Grant phase reasoning_effort is invalid") from exc
+    if effort != normalized_effort:
+        raise TaskExecutionGrantError("Grant phase reasoning_effort must be canonical")
     if type(phase["max_runtime_seconds"]) is not int or phase["max_runtime_seconds"] < 1:
         raise TaskExecutionGrantError("Grant phase runtime must be a positive integer")
 
@@ -582,7 +595,6 @@ def active_task_execution_grant(
     conn: sqlite3.Connection, *, now: Optional[int] = None,
 ) -> Optional[tuple[dict[str, Any], dict[str, str]]]:
     """Return the Board's one live/in-flight Grant, failing closed on ambiguity."""
-    now = int(time.time()) if now is None else int(now)
     rows = conn.execute(
         "SELECT payload FROM task_events WHERE kind = ? ORDER BY id",
         (ISSUED_EVENT,),
@@ -592,25 +604,67 @@ def active_task_execution_grant(
         grant, ref = _parse_issued_payload(row["payload"])
         if _terminal_exists(conn, ref):
             continue
+        # Nonterminal history remains authoritative even after its deadline.
+        # The exact dispatcher observation below records expiry durably; until
+        # then sibling mutation stays fail closed instead of silently reopening.
+        _consumption_rows(conn, grant["task"]["id"], ref)
+        active.append((grant, ref))
+    if len(active) > 1:
+        raise TaskExecutionGrantError("multiple active TaskExecutionGrants on one Board")
+    return active[0] if active else None
+
+
+def settle_expired_task_execution_grant(
+    conn: sqlite3.Connection,
+    ref: dict[str, str],
+    *,
+    task_id: str,
+    now: Optional[int] = None,
+) -> bool:
+    """Durably terminalize an expired, non-running Grant when dispatch observes it."""
+    now = int(time.time()) if now is None else int(now)
+    ref = _validate_reference(ref)
+    from hermes_cli import kanban_db as kb
+
+    with kb.write_txn(conn):
+        grant, stored_ref = _issued_record(conn, ref)
+        if stored_ref != ref or grant["task"]["id"] != task_id:
+            raise TaskExecutionGrantError("expiry settlement targets another Task")
+        if grant["board"] != _main_db_identity(conn):
+            raise TaskExecutionGrantError("Grant Board identity drifted during expiry settlement")
+        if _terminal_exists(conn, ref) or now < grant["expires_at"]:
+            return False
         receipts = _consumption_rows(conn, grant["task"]["id"], ref)
-        running = False
         if receipts:
             last = receipts[-1]
             task = conn.execute(
                 "SELECT status, current_run_id, claim_lock FROM tasks WHERE id = ?",
                 (grant["task"]["id"],),
             ).fetchone()
-            running = bool(
-                task
-                and task["status"] == "running"
-                and task["current_run_id"] == last["run_id"]
-                and task["claim_lock"] == last["claim_lock"]
+            if (task is not None and task["status"] == "running"
+                    and task["current_run_id"] == last["run_id"]
+                    and task["claim_lock"] == last["claim_lock"]):
+                return False
+            return mark_terminal(
+                conn,
+                last,
+                outcome="expired",
+                detail="Grant expired before the next exact Run was consumed",
             )
-        if running or (now < grant["expires_at"] and len(receipts) < grant["max_runs"]):
-            active.append((grant, ref))
-    if len(active) > 1:
-        raise TaskExecutionGrantError("multiple active TaskExecutionGrants on one Board")
-    return active[0] if active else None
+        kb._append_event(
+            conn,
+            grant["task"]["id"],
+            TERMINAL_EVENT,
+            {
+                "grant_id": ref["grant_id"],
+                "digest": ref["digest"],
+                "phase_index": -1,
+                "run_id": None,
+                "outcome": "expired",
+                "detail": "Grant expired before its first Run was consumed",
+            },
+        )
+        return True
 
 
 def assert_no_grant_sibling_mutation(
@@ -916,9 +970,9 @@ def _validate_durable_run_receipt(
 
 def validate_spawn_receipt(board_db: Path | str, receipt: dict[str, Any]) -> None:
     """Reopen the exact Board and revalidate a Run at a process-spawn boundary."""
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    with connect_closing(Path(board_db)) as conn:
+    board_path = Path(board_db).resolve(strict=True)
+    with closing(sqlite3.connect(board_path.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
         validate_run_receipt(conn, receipt)
 
 
@@ -944,6 +998,7 @@ def _source_boundary_paths(
         commands = (
             ("diff", "--name-only", "--no-renames", "-z", admission["base_commit"], "--"),
             ("ls-files", "--others", "--exclude-standard", "-z", "--"),
+            ("ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--"),
         )
         changed: set[str] = set()
         for args in commands:
@@ -951,6 +1006,15 @@ def _source_boundary_paths(
             if result.returncode != 0 or not isinstance(result.stdout, str):
                 raise TaskExecutionGrantError("Grant source boundary Git inspection failed")
             changed.update(path for path in result.stdout.split("\0") if path)
+        flags = kbw._git(workspace, "ls-files", "-v", "-z", "--", timeout=timeout)
+        if flags.returncode != 0 or not isinstance(flags.stdout, str):
+            raise TaskExecutionGrantError("Grant source boundary Git index inspection failed")
+        unsafe_flags = [
+            entry for entry in flags.stdout.split("\0")
+            if entry and (entry[0].islower() or entry.startswith("S "))
+        ]
+        if unsafe_flags:
+            raise TaskExecutionGrantError("Grant source boundary has hidden Git index state")
     except TaskExecutionGrantError:
         raise
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:

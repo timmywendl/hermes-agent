@@ -359,11 +359,19 @@ def _wave2_owner_binding(conn, task_id, run_id, admitted, owner):
         marker, binding = admitted[1], owner[1]
         request = marker['request_id']
         identity = json.loads(request.removeprefix('kanban:'))
-        if (not request.startswith('kanban:') or not isinstance(identity, list) or len(identity) != 3
-                or identity[1:] != [task_id, run_id] or type(identity[2]) is not int
+        if (not request.startswith('kanban:') or not isinstance(identity, list) or len(identity) not in {3, 6}
+                or identity[1:3] != [task_id, run_id] or type(identity[2]) is not int
                 or kb._require_slug(identity[0]) != identity[0]
                 or request != 'kanban:' + json.dumps(identity, separators=(',', ':'))):
             return False
+        if len(identity) == 6:
+            from hermes_cli import kanban_execution_grant as keg
+
+            receipt = keg.run_receipt_for_task(conn, task_id, run_id)
+            if (receipt is None
+                    or identity[3:] != [receipt['grant_id'], receipt['digest'], receipt['phase_index']]):
+                return False
+            keg.validate_run_receipt(conn, receipt)
         board_file = conn.execute('PRAGMA database_list').fetchone()[2]
         if not board_file or Path(board_file).resolve() != kb.kanban_db_path(board=identity[0]).resolve():
             return False

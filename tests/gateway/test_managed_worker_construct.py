@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -20,6 +21,99 @@ import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
 from tests.waiting import async_wait_until
+
+
+@pytest.mark.parametrize('model_free', [True, False])
+def test_validated_external_review_executes_without_model_agent(tmp_path, monkeypatch, model_free):
+    from contextlib import nullcontext
+    from agent import managed_worker as mw, runtime_session_store, title_generator
+    from gateway import session_kanban, session_policy
+    from gateway import session_worker_construct
+    from tools import approval, approval_context, process_registry
+
+    class Store:
+        def __init__(self, *args):
+            self.finished = False
+            stores.append(self)
+
+        def get_messages_as_conversation(self, _session):
+            return []
+
+        def flush_token_counts(self):
+            events.append('flush')
+
+        def finish(self):
+            self.finished = True
+            events.append('finish')
+
+        def close(self):
+            events.append('close')
+
+    class Controls:
+        def __init__(self, *_args):
+            self.stopped = threading.Event()
+            self.finish = threading.Event()
+            self.finish.set()
+
+        def approval(self, _data):
+            pytest.fail('review requested approval')
+
+        def clarify(self, *_args):
+            pytest.fail('unexpected clarification')
+
+    stores, events = [], []
+    monkeypatch.setattr(mw, 'bind_worker_policy', lambda _frame: None)
+    monkeypatch.setattr(runtime_session_store, 'WorkerRPC', lambda _home: lambda *_a, **_kw: {'owner_epoch': 1})
+    monkeypatch.setattr(runtime_session_store, 'RuntimeSessionStore', Store)
+    monkeypatch.setattr(session_kanban, 'bind_worker_context', lambda _frame: model_free)
+    monkeypatch.setattr(process_registry.process_registry, 'recover_from_checkpoint', lambda: None)
+    policy = SimpleNamespace(model='fixture', provider='fixture', base_url=None, skills_prompt='', toolsets=(),
+                             max_turns=1, reasoning_config=None, platform='cli', source='kanban',
+                             ignore_rules=False, pass_session_id=False, config=dict)
+    monkeypatch.setattr(session_policy, 'restore_policy', lambda _policy: policy)
+    monkeypatch.setattr(session_policy, 'register_worker_hooks', lambda _policy: None)
+    monkeypatch.setattr(session_policy, 'policy_scope', lambda _policy: nullcontext())
+    monkeypatch.setattr(mw, 'WorkerControls', Controls)
+    agent = SimpleNamespace(session_prompt_tokens=0, session_completion_tokens=0)
+    def discover(*_args):
+        assert not model_free
+        events.append('mcp')
+    def construct(*_args, **_kwargs):
+        assert not model_free
+        events.append('construct')
+        return agent
+    def route(*_args):
+        assert not model_free
+        return {'provider': 'fixture'}
+    monkeypatch.setattr(mw, 'discover_profile_mcp', discover)
+    monkeypatch.setattr(mw, '_construct_agent', construct)
+    monkeypatch.setattr(mw, '_agent_runtime_route', route)
+    monkeypatch.setattr(mw, 'retire_agent', lambda _agent: events.append('retire'))
+    monkeypatch.setitem(sys.modules, 'run_agent', SimpleNamespace(AIAgent=object))
+    monkeypatch.setattr(session_worker_construct, 'construct_kwargs', lambda *_: {})
+    monkeypatch.setattr(session_worker_construct, 'checkpoint_agent_kwargs', lambda *_: {})
+    monkeypatch.setattr(session_worker_construct, 'routing_agent_kwargs', lambda *_: {})
+    monkeypatch.setattr(approval, 'register_gateway_notify', lambda *_: None)
+    monkeypatch.setattr(approval, 'unregister_gateway_notify', lambda *_: None)
+    monkeypatch.setattr(approval_context, 'set_current_session_key', lambda *_: None)
+    monkeypatch.setattr(title_generator, 'wait_for_title_upgrades', lambda: None)
+
+    def review(turn_agent, _frame, history):
+        assert turn_agent is (None if model_free else agent) and history == []
+        events.append('review')
+        return {'final_response': 'reviewed'}
+
+    monkeypatch.setattr(session_kanban, 'run_worker_turns', review)
+    scope = {'profile_id': str(tmp_path), 'session_id': 'session', 'execution_id': 'execution',
+             'generation': 1, 'pid': os.getpid(), 'birth': 1, 'secret': 'fixture', 'epoch': 1}
+    frame = {'home': str(tmp_path), 'scope': scope, 'policy': {}, 'route': 'fixture', 'text': 'review',
+             'api_key': None, 'user_id': 'fixture', 'chat_id': 'fixture'}
+    channel = SimpleNamespace(send=lambda kind, **_payload: events.append(kind))
+    mw.execute(frame, channel)
+    prefix = [] if model_free else ['mcp', 'construct']
+    middle = [] if model_free else ['retire']
+    assert events == prefix + ['ready', 'review'] + middle + ['flush', 'result', 'finish', 'finished', 'close']
+    assert stores[0].finished
 
 
 def _reply(handler, body, text):

@@ -520,7 +520,7 @@ def bind_worker_context(frame):
     import os
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
-        return
+        return False
     if frame['policy']['source'] != 'kanban':
         raise ValueError('invalid_kanban_policy')
     env = {'HERMES_KANBAN_TASK': context['task_id'], 'HERMES_KANBAN_BOARD': context['board'],
@@ -546,7 +546,7 @@ def bind_worker_context(frame):
             if execution_grant is not None:
                 from hermes_cli import kanban_execution_grant as keg
 
-                grant, _phase = keg.validate_run_receipt(conn, execution_grant)
+                grant, phase = keg.validate_run_receipt(conn, execution_grant)
                 _require_execution_receipt_matches_claim(
                     execution_grant,
                     context,
@@ -564,9 +564,16 @@ def bind_worker_context(frame):
                     or task.claim_lock != context['claim_lock']):
                 raise RuntimeStoreError('stale_kanban_claim')
             from hermes_cli.kanban_pr_acceptance_store import wave2_enabled
-            if (kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review'
-                    and wave2_enabled(conn, task.id)):
+            external_review = (kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review'
+                               and wave2_enabled(conn, task.id))
+            if external_review:
                 _claude_review_config(context)
+            model_free = bool(execution_grant is not None and external_review)
+            if model_free and (phase['name'] != 'reviewer' or phase['lane'] != 'review'
+                               or phase['assignee'] != task.assignee
+                               or context.get('profile') != phase['assignee']
+                               or context.get('execution_reviewer') != phase['assignee']):
+                raise RuntimeStoreError('unknown_execution')
             # The dispatcher's spawned worker stays the run's pid (reclaim, timeout and operator
             # kills target it; ``_watch_submitter`` ties this interpreter's life to it). The bound
             # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.
@@ -590,6 +597,7 @@ def bind_worker_context(frame):
     _watch_submitter(Path(context['db']), context['run_id'])
     os.environ.update(env)
     os.chdir(context['workspace'])
+    return model_free
 
 
 _TURNS_DONE = threading.Event()
@@ -621,7 +629,8 @@ def run_worker_turns(agent, frame, history):
     with worker_turn_scope(frame):
         # The agent consumes explicit one-turn attributes, not the ContextVar: arm them exactly as
         # the in-process runner does (voice route marker + surface note on the user message).
-        arm_surface_turn(agent)
+        if agent is not None:
+            arm_surface_turn(agent)
         return _run_worker_turns(agent, frame, history)
 
 

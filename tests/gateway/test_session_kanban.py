@@ -5,6 +5,118 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.hermes_cli.test_kanban_execution_grant import grant_board as disposable_grant_board
+
+
+def test_model_free_review_turn_records_result_without_agent(monkeypatch):
+    from gateway import session_kanban as sk
+
+    context = {'claude_review': {'executable': '/fixture/claude', 'config_dir': '/fixture/config'}}
+    frame = {'policy': {'kanban_json': json.dumps(context), 'request_json': '{}'}}
+    calls = []
+    monkeypatch.setattr(sk, '_run_claude_review', lambda ctx: calls.append(ctx) or {'final_response': 'reviewed'})
+    monkeypatch.setattr(sk, '_record_worker_result', lambda ctx, code, output: calls.append((ctx, code, output)))
+    result = sk.run_worker_turns(None, frame, [])
+    assert result['final_response'] == 'reviewed'
+    assert calls[0] == context
+    assert calls[1][0] == context and calls[1][2] == 'reviewed'
+
+
+@pytest.mark.parametrize(('has_grant', 'wave2', 'review_lane', 'expected', 'fault'), [
+    (True, True, True, True, None),
+    (False, True, True, False, None),
+    (True, False, True, False, None),
+    (True, True, False, False, None),
+    (True, True, True, None, 'claim'),
+    (True, True, True, None, 'reviewer'),
+    (True, True, True, None, 'phase'),
+])
+def test_model_free_selection_requires_validated_grant_and_wave2_review(
+        tmp_path, monkeypatch, has_grant, wave2, review_lane, expected, fault):
+    from contextlib import nullcontext
+    from gateway import session_kanban as sk
+    from hermes_cli import kanban_db as kb, kanban_db_connect, kanban_db_dispatch, kanban_execution_grant
+    from hermes_cli import kanban_pr_acceptance_store
+
+    receipt = {'task_id': 'task', 'run_id': 7, 'claim_lock': 'fixture-claim'}
+    context = {'task_id': 'task', 'run_id': 7, 'claim_lock': 'fixture-claim', 'board': 'fixture',
+               'db': str(tmp_path / 'db'), 'workspace': str(tmp_path), 'workspaces_root': str(tmp_path),
+               'profile': 'reviewer', 'branch': None, 'tenant': None, 'goal_mode': False,
+               'max_runtime_seconds': 60, 'execution_allowed_source_paths': ['fixture.py'],
+               'execution_reviewer': 'reviewer',
+               'claude_review': {'executable': '/fixture/claude', 'config_dir': '/fixture/config'}}
+    if has_grant:
+        context['execution_grant'] = receipt
+    task = SimpleNamespace(id='task', status='running', current_run_id=7,
+                           claim_lock='fixture-claim', assignee='reviewer')
+    conn = SimpleNamespace(execute=lambda *_a: SimpleNamespace(fetchone=lambda: None))
+    phase = {'name': 'reviewer', 'lane': 'review', 'assignee': 'reviewer'}
+    if fault == 'claim':
+        receipt['claim_lock'] = 'wrong-claim'
+    elif fault == 'reviewer':
+        context['profile'] = 'different-reviewer'
+    elif fault == 'phase':
+        phase['name'] = 'developer'
+    seen = []
+    monkeypatch.setattr(kanban_db_connect, 'connect_closing', lambda _path: nullcontext(conn))
+    monkeypatch.setattr(kb, 'write_txn', lambda _conn: nullcontext())
+    monkeypatch.setattr(kb, 'get_task', lambda *_a: task)
+    monkeypatch.setattr(kb, '_retry_status_for_run', lambda *_a: 'review' if review_lane else 'ready')
+    monkeypatch.setattr(kb, '_append_event', lambda *_a, **_kw: seen.append('worker_bound'))
+    monkeypatch.setattr(kanban_pr_acceptance_store, 'wave2_enabled', lambda *_a: wave2)
+    monkeypatch.setattr(kanban_db_dispatch, 'BOARD_EXECUTION_ENABLED', True)
+    monkeypatch.setattr(kanban_db_dispatch, '_process_fingerprint', lambda _pid: 'fixture-birth')
+    monkeypatch.setattr(kanban_execution_grant, 'validate_run_receipt',
+                        lambda _conn, claim: (seen.append(('validated', claim)) or
+                                              ({'allowed_source_paths': ['fixture.py']}, phase)))
+    monkeypatch.setattr(sk, '_watch_submitter', lambda *_a: None)
+    monkeypatch.setattr('os.chdir', lambda _path: None)
+    frame = {'policy': {'source': 'kanban', 'kanban_json': json.dumps(context)}}
+    if fault:
+        from hermes_state_runtime import RuntimeStoreError
+        with pytest.raises(RuntimeStoreError, match='unknown_execution'):
+            sk.bind_worker_context(frame)
+        assert 'worker_bound' not in seen
+        return
+    assert sk.bind_worker_context(frame) is expected
+    assert 'worker_bound' in seen
+    if has_grant:
+        assert seen[0] == ('validated', receipt)
+
+
+def test_model_free_selection_checks_disposable_grant_receipt(disposable_grant_board, monkeypatch):
+    from contextlib import closing
+    from gateway import session_kanban as sk
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_execution_grant as keg
+    from tests.hermes_cli.test_kanban_execution_grant import _issue, _materialize_workspace, _record_retired_fixture_worker
+
+    with closing(kbc.connect()) as conn:
+        grant, ref = _issue(conn, disposable_grant_board)
+        developer, _ = keg.consume_task_execution_grant(conn, ref, task_id=disposable_grant_board['task_id'])
+        workspace = _materialize_workspace(disposable_grant_board)
+        assert kb.request_review(conn, developer.id, reviewer='reviewer-fixture', summary='fixture',
+                                 expected_run_id=developer.current_run_id, expected_claim_lock=developer.claim_lock)
+        _record_retired_fixture_worker(conn, developer.current_run_id)
+        reviewer, receipt = keg.consume_task_execution_grant(conn, ref, task_id=developer.id)
+
+    monkeypatch.setattr('hermes_cli.kanban_pr_acceptance_store.wave2_enabled', lambda *_: True)
+    monkeypatch.setattr(sk, '_watch_submitter', lambda *_: None)
+    monkeypatch.setattr('os.chdir', lambda _path: None)
+    context = {'task_id': reviewer.id, 'run_id': reviewer.current_run_id, 'claim_lock': reviewer.claim_lock,
+               'board': 'default', 'db': str(disposable_grant_board['db']), 'workspace': str(workspace),
+               'workspaces_root': str(disposable_grant_board['tmp']), 'profile': 'reviewer-fixture',
+               'branch': None, 'tenant': None, 'goal_mode': False, 'max_runtime_seconds': 120,
+               'execution_allowed_source_paths': grant['allowed_source_paths'],
+               'execution_reviewer': 'reviewer-fixture', 'execution_grant': receipt,
+               'claude_review': {'executable': '/fixture/claude', 'config_dir': '/fixture/config'}}
+    frame = {'policy': {'source': 'kanban', 'kanban_json': json.dumps(context)}}
+    assert sk.bind_worker_context(frame) is True
+    from hermes_state_runtime import RuntimeStoreError
+    context['claim_lock'] = 'wrong-claim'
+    frame['policy']['kanban_json'] = json.dumps(context)
+    with pytest.raises(RuntimeStoreError, match='unknown_execution'):
+        sk.bind_worker_context(frame)
+
 
 @pytest.mark.parametrize('command', [
     'pytest --help',
@@ -441,9 +553,12 @@ def test_pilot_review_receipt_uses_real_check_and_matching_events(tmp_path, monk
     command = "python3 - <<'HERMES_REVIEW'\n" + script + 'HERMES_REVIEW'
     cli = tmp_path / 'fake-claude'
     cli.write_text(f'#!{sys.executable}\n'
-                   'import json, subprocess, sys\n'
+                   'import json, os, subprocess, sys\n'
                    'if "--version" in sys.argv:\n'
                    '    print("2.1.323 (Claude Code)"); sys.exit(0)\n'
+                   'assert os.getpgrp() == os.getpgid(os.getppid())\n'
+                   'probe = subprocess.check_output(["/bin/bash", "-c", "ps -o pgid= -p $$"], text=True)\n'
+                   'assert int(probe.strip()) == os.getpgrp()\n'
                    'sys.stdin.read()\n'
                    f'command = {command!r}\n'
                    'run = subprocess.run(command, shell=True, capture_output=True, text=True, check=False)\n'

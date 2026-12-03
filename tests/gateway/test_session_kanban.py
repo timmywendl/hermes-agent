@@ -1,11 +1,19 @@
 """Task claims, not caller-supplied launch policy, authorize Kanban execution."""
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from tests.hermes_cli.test_kanban_execution_grant import grant_board as disposable_grant_board
+from tests.hermes_cli.test_kanban_execution_grant import grant_board
+
+disposable_grant_board = grant_board
+
+
+@pytest.fixture(autouse=True)
+def _isolate_worker_environment(monkeypatch):
+    monkeypatch.setattr(os, 'environ', os.environ.copy())
 
 
 def test_model_free_review_turn_records_result_without_agent(monkeypatch):
@@ -1470,3 +1478,82 @@ async def test_board_pause_run_task_has_no_creation_resume_or_submission():
     # An unusable connection proves refusal precedes every session/claim access.
     with pytest.raises(RuntimeStoreError, match='board_execution_paused'):
         await run_task(object(), {})
+
+
+def test_review_stop_before_launch_never_starts_process(monkeypatch):
+    import subprocess
+    import threading
+    from gateway.session_kanban import _ReviewInterrupted, _review_process
+    stopped = threading.Event()
+    stopped.set()
+    monkeypatch.setattr(subprocess, 'Popen', lambda *_a, **_kw: pytest.fail('CLI started after Stop'))
+    with pytest.raises(_ReviewInterrupted):
+        _review_process(['fixture'], stop_event=stopped, timeout=2, input='prompt',
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='utf-8')
+
+
+@pytest.mark.platforms('macos', 'linux')
+@pytest.mark.live_system_guard_bypass  # disposable CLI child may be reparented before Stop cleanup
+def test_review_stop_terminates_fake_cli(tmp_path):
+    import subprocess
+    import sys
+    import threading
+    import time
+    import psutil
+    from gateway.session_kanban import _ReviewInterrupted, _review_process
+    marker = tmp_path / 'pid'
+    stopped = threading.Event()
+    errors = []
+    program = ("import os,pathlib,subprocess,sys,time\n"
+               "code='import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print(1,flush=True); time.sleep(60)'\n"
+               "child=subprocess.Popen([sys.executable,'-c',code],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)\n"
+               "child.stdout.readline()\n"
+               "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())+' '+str(child.pid))\n"
+               "time.sleep(60)\n")
+    def run():
+        try:
+            _review_process([sys.executable, '-c', program, str(marker)], stop_event=stopped, timeout=10,
+                            input='prompt', stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='utf-8')
+        except BaseException as exc:
+            errors.append(exc)
+    thread = threading.Thread(target=run)
+    thread.start()
+    child = None
+    deadline = time.monotonic() + 5
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    try:
+        assert marker.exists()
+        pid, child_pid = map(int, marker.read_text().split())
+        child = psutil.Process(child_pid)
+        stopped.set()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], _ReviewInterrupted)
+        assert not psutil.pid_exists(pid)
+        deadline = time.monotonic() + 3
+        try:
+            while psutil.Process(child_pid).status() != psutil.STATUS_ZOMBIE and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert psutil.Process(child_pid).status() == psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            pass
+    finally:
+        stopped.set()
+        thread.join(timeout=5)
+        if child is not None:
+            try:
+                if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                    child.kill()
+            except psutil.Error:
+                pass
+
+
+def test_review_stop_before_cli_returns_interrupted_without_applying(monkeypatch):
+    import threading
+    from gateway import session_kanban as sk
+    stopped = threading.Event()
+    stopped.set()
+    monkeypatch.setattr(sk, '_run_claude_review', lambda *_a: pytest.fail('review launched after Stop'))
+    result = sk._run_task_turns(None, {}, [], {'claude_review': {}}, stopped)
+    assert result == {'final_response': '', 'interrupted': True}

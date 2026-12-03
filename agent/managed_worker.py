@@ -139,8 +139,8 @@ ORPHAN_GRACE_SECONDS = 10
 
 
 def _die_with_owner():
-    """Then end this worker and, on POSIX, every descendant still in its process group: the owner
-    spawns it as a group leader (``start_new_session``). Tools that open their own session (the
+    """Then end this worker and, on POSIX, every descendant still in its process group: the
+    owner or its Guardian supervisor starts it as a group leader. Tools that open their own session (the
     terminal tool, background processes meant to outlive the turn) are not in it. Never a group
     this process does not lead."""
     def kill():
@@ -364,8 +364,6 @@ def execute(frame, channel):
                 if controls.stopped.is_set():
                     from agent.interrupt_compat import request_hard_interrupt
                     request_hard_interrupt(agent)
-            elif controls.stopped.is_set():
-                raise RuntimeError('managed_worker_stopped')
             channel.send('ready', pid=os.getpid())
             history = store.get_messages_as_conversation(scope['session_id'])
             from gateway.session_kanban import run_worker_turns
@@ -379,7 +377,10 @@ def execute(frame, channel):
                 frame = {**frame, 'text': content}
             before = (getattr(agent, 'session_prompt_tokens', 0) or 0,
                       getattr(agent, 'session_completion_tokens', 0) or 0)
-            result = run_worker_turns(agent, frame, history)
+            if model_free_review:
+                result = run_worker_turns(agent, frame, history, stop_event=controls.stopped)
+            else:
+                result = run_worker_turns(agent, frame, history)
             result['_turn_input_tokens'] = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
             result['_turn_output_tokens'] = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
             if agent is not None:
@@ -464,16 +465,72 @@ def hello():
     return {'pid': me.pid, 'birth': me.create_time(), 'ancestors': [p.pid for p in me.parents()[:3]]}
 
 
-def guardian(owner_pid, owner_birth, command, witness_fd):
-    """Hold the original session identity until its owner has retired the group."""
+def _guardian_read_socket(witness, size):
+    data = b''
+    while len(data) < size:
+        part = witness.recv(size - len(data))
+        if not part:
+            return b''
+        data += part
+    return data
+
+
+def _guardian_members(pgid):
+    """The unreaped direct child pins pgid; classify every other member."""
+    import errno
+    from gateway.session_managed_worker import _darwin_proc_info, _guardian_group_snapshot
+    members = _guardian_group_snapshot(pgid)
+    if pgid not in members:
+        raise RuntimeError('guardian_group_unknown')
+    live = set()
+    for pid in members:
+        try:
+            info = _darwin_proc_info(pid)
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                continue
+            raise
+        if info.pgid != pgid:
+            raise RuntimeError('guardian_group_unknown')
+        live.add(pid)
+    return members, live
+
+
+def _guardian_retire(child):
+    """Retire a pinned worker group before reaping its direct-child leader."""
     import signal
+    import time
+    pgid = child.pid
+    _, live = _guardian_members(pgid)
+    if live - {pgid}:
+        try:
+            os.killpg(pgid, signal.SIGTERM)  # windows-footgun: ok — supervisor runs on Darwin
+        except ProcessLookupError:
+            pass
+        time.sleep(2)
+        _, live = _guardian_members(pgid)
+    if live:
+        try:
+            os.killpg(pgid, signal.SIGKILL)  # windows-footgun: ok — supervisor runs on Darwin
+        except ProcessLookupError:
+            pass
+    previous = None
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        members, live = _guardian_members(pgid)
+        if not live and members == previous:
+            child.wait(timeout=2)
+            return True
+        previous = members if not live else None
+        time.sleep(.02)
+    return False
+
+
+def guardian(owner_pid, owner_birth, command, witness_fd):
+    """Supervise a Worker-owned group; only this process can reap the Worker."""
     import socket
     import subprocess
-    import time
     import psutil
-
-    if os.name == 'nt' or os.getpid() != os.getpgrp() or os.getsid(0) != os.getpid():
-        return 1
     try:
         owner = psutil.Process(owner_pid)
         if owner.create_time() != owner_birth or os.getppid() != owner_pid:
@@ -481,59 +538,39 @@ def guardian(owner_pid, owner_birth, command, witness_fd):
     except psutil.Error:
         return 1
     witness = socket.socket(fileno=witness_fd)
-    witness.settimeout(5)
-    nonce = b''
-    while len(nonce) < 32:
-        part = witness.recv(32 - len(nonce))
-        if not part:
-            return 1
-        nonce += part
-    # Caught handlers reset on exec, so the child retains normal signal semantics.
-    shutdown = [False]
-    def request_shutdown(*_args):
-        shutdown[0] = True
-    signal.signal(signal.SIGUSR1, request_shutdown)  # windows-footgun: ok — guardian is POSIX-only
-    signal.signal(signal.SIGTERM, lambda *_args: None)
-    # The owner may cancel acquisition before it has registered this guardian. Do not
-    # launch the worker until it has received the nonce-bound readiness and adopted us.
-    witness.sendall(b'R' + nonce)
-    witness.settimeout(.2)
-    start = b''
-    while not shutdown[0] and len(start) < 33:
-        try:
-            part = witness.recv(33 - len(start))
-            if not part:
-                return 1
-            start += part
-        except TimeoutError:
-            try:
-                if owner.create_time() != owner_birth or not owner.is_running() or os.getppid() != owner_pid:
-                    return 1
-            except psutil.Error:
-                return 1
-    if not shutdown[0] and start != b'G' + nonce:
+    witness.settimeout(60)
+    nonce = _guardian_read_socket(witness, 32)
+    if len(nonce) != 32:
         return 1
-    child = subprocess.Popen(command, close_fds=True) if not shutdown[0] else None
-    # Only the worker owns the framed stdio pipes; the guardian must not keep them open.
-    for fd in (0, 1, 2):
-        os.close(fd)
-    while not shutdown[0]:
-        child.poll()  # reap the worker, but keep this session leader alive for the owner
+    witness.sendall(b'R' + nonce)
+    start = _guardian_read_socket(witness, 33)
+    if start == b'S' + nonce:
+        witness.sendall(b'C' + nonce)
+    elif start == b'G' + nonce:
+        child = subprocess.Popen(command, close_fds=True, start_new_session=True)
+        for fd in (0, 1, 2):
+            os.close(fd)
         try:
-            if owner.create_time() != owner_birth or not owner.is_running() or os.getppid() != owner_pid:
-                break
-        except psutil.Error:
-            break
-        time.sleep(.2)
-    os.killpg(os.getpgrp(), signal.SIGTERM)  # windows-footgun: ok — guardian is POSIX-only
-    time.sleep(2)
+            witness.settimeout(None)
+            request = _guardian_read_socket(witness, 33)  # shutdown or owner EOF
+        except OSError:
+            request = b''
+        try:
+            clean = _guardian_retire(child) and request == b'S' + nonce
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            clean = False
+        try:
+            witness.sendall((b'C' if clean else b'U') + nonce)
+        except OSError:
+            return 1
+    else:
+        return 1
+    witness.settimeout(5)
     try:
-        witness.sendall(nonce)
+        _guardian_read_socket(witness, 33)  # owner ACK; no proof depends on supervisor wait
     except OSError:
-        pass  # owner loss still requires physical group termination
-    witness.close()
-    os.killpg(os.getpgrp(), signal.SIGKILL)  # windows-footgun: ok — guardian is POSIX-only
-    return 1
+        pass
+    return 0
 
 
 def main():

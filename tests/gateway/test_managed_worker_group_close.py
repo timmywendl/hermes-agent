@@ -85,7 +85,7 @@ def test_close_reaps_the_workers_tool_children():
 
 @pytest.mark.platforms("macos")
 @pytest.mark.live_system_guard_bypass
-def test_close_after_reaped_leader_reaps_its_remaining_child():
+def test_guardian_pins_exited_leader_until_children_retired():
     # The fake worker creates an inert grandchild; no Hermes worker is started.
     program = ("import subprocess, sys, time\n"
                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
@@ -97,14 +97,15 @@ def test_close_after_reaped_leader_reaps_its_remaining_child():
     supervisor = ManagedWorker(process)
     worker, child = map(int, process.stdout.readline().split())
     try:
-        assert os.getpgid(worker) == process.pid
-        assert os.getpgid(child) == process.pid
+        assert os.getpgid(worker) == worker
+        assert os.getpgid(child) == worker
+        assert psutil.Process(worker).ppid() == process.pid
         os.kill(worker, 9)
         wait_until(lambda: _gone(worker), timeout=5, what='fake worker exit')
         assert process.poll() is None
         supervisor.close()
         assert supervisor.group_retirement == 'GROUP_CLEAN'
-        wait_until(lambda: _gone(child), timeout=5, what='child exit after the leader was reaped')
+        wait_until(lambda: _gone(child), timeout=5, what='child exit after the worker stopped')
         assert process.poll() is not None
         supervisor.close()
     finally:
@@ -112,7 +113,6 @@ def test_close_after_reaped_leader_reaps_its_remaining_child():
             os.kill(child, 9)
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
 
 
@@ -144,15 +144,14 @@ def test_guardian_escalates_for_term_resistant_child_without_touching_other_sess
                 os.kill(pid, 9)
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
         other.kill()
         other.wait(timeout=5)
 
 
-@pytest.mark.platforms("linux", "macos")
+@pytest.mark.platforms("macos")
 @pytest.mark.live_system_guard_bypass
-def test_guardian_cleans_its_group_after_owner_dies(tmp_path):
+def test_supervisor_cleans_worker_group_after_owner_dies(tmp_path):
     import json
     result = tmp_path / 'processes.json'
     worker = ("import json,os,pathlib,subprocess,sys,time\n"
@@ -178,7 +177,8 @@ def test_guardian_cleans_its_group_after_owner_dies(tmp_path):
     try:
         wait_until(result.is_file, timeout=10, what='fake worker start')
         worker_pid, child_pid = json.loads(result.read_text())
-        assert os.getpgid(worker_pid) == guardian_pid == os.getpgid(child_pid)
+        assert os.getpgid(worker_pid) == worker_pid == os.getpgid(child_pid)
+        assert psutil.Process(worker_pid).ppid() == guardian_pid
         process.kill()
         process.wait(timeout=5)
         wait_until(lambda: all(_gone(pid) for pid in (guardian_pid, worker_pid, child_pid)),
@@ -189,7 +189,6 @@ def test_guardian_cleans_its_group_after_owner_dies(tmp_path):
                 os.kill(pid, 9)
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
         process.stdout.close()
 
@@ -220,7 +219,6 @@ def test_guardian_does_not_signal_tool_in_a_new_session():
                 candidate.kill()
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
 
 
@@ -236,12 +234,10 @@ def test_dead_guardian_returns_unknown_without_signalling_its_old_group():
     try:
         process.kill()
         wait_until(lambda: process.poll() is not None, timeout=5, what='guardian exit observed')
-        assert process._internal_poll() is None
-        assert os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT).si_pid == process.pid
-        with pytest.raises(ManagedExecutionUnknown, match='managed_guardian_identity_unknown'):
+        with pytest.raises((ManagedExecutionUnknown, OSError)):
             supervisor.close()
         assert supervisor.group_retirement == 'UNKNOWN'
-        with pytest.raises(ManagedExecutionUnknown, match='managed_guardian_identity_unknown'):
+        with pytest.raises((ManagedExecutionUnknown, OSError)):
             supervisor.close()
         assert not _gone(child)
     finally:
@@ -251,39 +247,31 @@ def test_dead_guardian_returns_unknown_without_signalling_its_old_group():
                 candidate.kill()
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
 
 
-def test_guardian_birth_mismatch_never_signals_group(monkeypatch):
+def test_guardian_rejects_changed_group_without_signalling(monkeypatch):
     from types import SimpleNamespace
+    from agent.managed_worker import _guardian_members
     from gateway import session_managed_worker as smw
-
-    signals = []
-    process = SimpleNamespace(pid=12345, _hermes_guardian=True, poll=lambda: None)
-    monkeypatch.setattr(smw, '_darwin_proc_info', lambda _pid: SimpleNamespace(
-        pid=12345, pgid=12345, sec=10, usec=0, status=2))
-    supervisor = ManagedWorker(process)
-    supervisor.guardian_identity = (12345, 12345, 9, 0)
-    monkeypatch.setattr(smw, '_guardian_waitid', lambda _pid: None)
-    monkeypatch.setattr(os, 'getsid', lambda pid: pid)
-    monkeypatch.setattr(os, 'kill', lambda *args: signals.append(args))
-    with pytest.raises(ManagedExecutionUnknown, match='managed_guardian_identity_unknown'):
-        supervisor._request_guardian_shutdown()
-    assert signals == []
+    monkeypatch.setattr(smw, '_guardian_group_snapshot', lambda _pid: frozenset({123, 124}))
+    monkeypatch.setattr(smw, '_darwin_proc_info', lambda pid: SimpleNamespace(pgid=123 if pid == 123 else 999))
+    monkeypatch.setattr(os, 'kill', lambda *_a: pytest.fail('unverified identity signalled'))
+    with pytest.raises(RuntimeError, match='guardian_group_unknown'):
+        _guardian_members(123)
 
 
-def test_stopped_child_wait_observation_does_not_reap_exit(monkeypatch):
+def test_supervisor_never_reaps_before_complete_snapshot(monkeypatch):
     from types import SimpleNamespace
-    from gateway import session_managed_worker as smw
-    calls = []
-    def waitid(_kind, _pid, flags):
-        calls.append(flags)
-        return SimpleNamespace(si_code=os.CLD_STOPPED) if len(calls) == 1 else None
-    monkeypatch.setattr(os, 'waitid', waitid)
-    assert smw._guardian_waitid(12345) is None
-    assert calls == [os.WEXITED | os.WNOHANG | os.WNOWAIT, os.WSTOPPED | os.WNOHANG,
-                     os.WEXITED | os.WNOHANG | os.WNOWAIT]
+    from agent import managed_worker as mw
+    seen = []
+    child = SimpleNamespace(pid=123, wait=lambda **_kw: seen.append('reap'))
+    def snapshot(_pid):
+        seen.append('snapshot')
+        return frozenset({123}), set()
+    monkeypatch.setattr(mw, '_guardian_members', snapshot)
+    assert mw._guardian_retire(child)
+    assert seen == ['snapshot', 'snapshot', 'snapshot', 'reap']
 
 
 def test_truncated_group_snapshot_fails_closed(monkeypatch):
@@ -296,43 +284,28 @@ def test_truncated_group_snapshot_fails_closed(monkeypatch):
         smw._guardian_group_snapshot(12345)
 
 
-def test_wrong_witness_cannot_produce_group_clean(monkeypatch):
+def test_wrong_witness_cannot_produce_group_clean():
     from types import SimpleNamespace
-    from gateway import session_managed_worker as smw
     class Witness:
-        def settimeout(self, _timeout):
-            pass
         def recv(self, _size):
-            return b'x' * 32
+            return b'C' + b'x' * 32
+        def sendall(self, _value):
+            pytest.fail('ACK for wrong nonce')
     process = SimpleNamespace(pid=12345, _hermes_guardian=True, _guardian_witness=Witness(),
                               _guardian_nonce=b'y' * 32)
-    monkeypatch.setattr(smw, '_darwin_proc_info', lambda pid: SimpleNamespace(
-        pid=pid, pgid=pid, sec=1, usec=2, status=2))
-    monkeypatch.setattr(smw, '_guardian_waitid', lambda pid: SimpleNamespace(
-        si_pid=pid, si_code=os.CLD_KILLED, si_status=9))
-    monkeypatch.setattr(smw, '_guardian_group_snapshot', lambda _pid: pytest.fail('unverified witness'))
-    with pytest.raises(ManagedExecutionUnknown, match='witness_unknown'):
-        ManagedWorker(process)._prove_guardian_cleanup()
+    worker = ManagedWorker(process)
+    with pytest.raises(ManagedExecutionUnknown, match='group_unknown'):
+        worker._prove_guardian_cleanup()
+    assert worker.group_retirement == 'UNKNOWN'
 
 
-def test_missing_guardian_in_snapshot_cannot_produce_group_clean(monkeypatch):
-    from types import SimpleNamespace
+def test_missing_worker_leader_cannot_produce_group_clean(monkeypatch):
+    from agent.managed_worker import _guardian_members
     from gateway import session_managed_worker as smw
-    class Witness:
-        def settimeout(self, _timeout):
-            pass
-        def recv(self, _size):
-            return b'x' * 32
-    process = SimpleNamespace(pid=12345, _hermes_guardian=True, _guardian_witness=Witness(),
-                              _guardian_nonce=b'x' * 32, wait=lambda **_kw: -9)
-    monkeypatch.setattr(smw, '_darwin_proc_info', lambda pid: SimpleNamespace(
-        pid=pid, pgid=pid, sec=1, usec=2, status=2))
-    monkeypatch.setattr(smw, '_guardian_waitid', lambda pid: SimpleNamespace(
-        si_pid=pid, si_code=os.CLD_KILLED, si_status=9))
     monkeypatch.setattr(smw, '_guardian_group_snapshot', lambda _pid: frozenset())
-    with pytest.raises(ManagedExecutionUnknown, match='snapshot_unknown'):
-        ManagedWorker(process)._prove_guardian_cleanup()
-    assert not getattr(process, '_guardian_proved', False)
+    monkeypatch.setattr(smw, '_darwin_proc_info', lambda _pid: pytest.fail('missing pinned leader'))
+    with pytest.raises(RuntimeError, match='guardian_group_unknown'):
+        _guardian_members(12345)
 
 
 @pytest.mark.platforms("macos")
@@ -350,26 +323,24 @@ def test_witness_descriptor_is_not_inherited_by_fake_worker():
     finally:
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
 
 
 @pytest.mark.platforms("macos")
 @pytest.mark.live_system_guard_bypass
-def test_guardian_handle_refuses_reap_until_group_proof():
+def test_supervisor_stays_alive_until_group_proof():
     process = _fixture_guardian("print('finished',flush=True)")
     supervisor = ManagedWorker(process)
     try:
         assert process.stdout.readline().strip() == b'finished'
         assert process.poll() is None
-        with pytest.raises(ManagedExecutionUnknown, match='reap_before_proof'):
+        with pytest.raises(subprocess.TimeoutExpired):
             process.wait(timeout=0)
         supervisor.close()
-        assert process.wait(timeout=1) == -9
+        assert process.wait(timeout=1) == 0
     finally:
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
 
 
@@ -393,16 +364,15 @@ def test_cancelled_acquisition_retires_late_guardian():
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        await asyncio.wait_for(asyncio.to_thread(wait_until, lambda: getattr(process, '_guardian_proved', False),
+        await asyncio.wait_for(asyncio.to_thread(wait_until, lambda: process.poll() is not None,
                                                 10, .01, 'late guardian cleanup'), 12)
     try:
         asyncio.run(run())
-        assert process.wait(timeout=1) == -9
+        assert process.wait(timeout=1) == 0
     finally:
         release.set()
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
 
 
@@ -430,34 +400,20 @@ def test_guardian_killed_during_shutdown_is_not_claimed_clean():
                 candidate.kill()
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
 
 
 @pytest.mark.platforms("macos")
 @pytest.mark.live_system_guard_bypass
-def test_killed_after_witness_with_live_group_is_unknown():
-    owner, child_socket = socket.socketpair()
-    nonce = os.urandom(32)
-    program = ("import socket,subprocess,sys,time\n"
-               "s=socket.socket(fileno=int(sys.argv[1])); n=s.recv(32)\n"
-               "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(120)'],"
-               "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
-               "s.sendall(n); print(p.pid,flush=True); time.sleep(120)\n")
-    process = _GuardianPopen([sys.executable, '-c', program, str(child_socket.fileno())],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             pass_fds=(child_socket.fileno(),), **WORKER_POPEN)
-    process._hermes_guardian = True
-    process._guardian_witness = owner
-    process._guardian_nonce = nonce
-    child_socket.close()
-    owner.sendall(nonce)
+def test_guardian_killed_before_proof_with_live_group_is_unknown():
+    # A supervisor that dies without a completed proof cannot produce GROUP_CLEAN.
+    process = _fixture_guardian("import os,time; print(os.getpid(),flush=True); time.sleep(120)")
     supervisor = ManagedWorker(process)
     child = int(process.stdout.readline())
     identity = psutil.Process(child).create_time()
     try:
         supervisor._request_guardian_shutdown = process.kill
-        with pytest.raises(ManagedExecutionUnknown, match='group_unknown'):
+        with pytest.raises((ManagedExecutionUnknown, OSError)):
             supervisor.close()
         assert supervisor.group_retirement == 'UNKNOWN' and not _gone(child)
     finally:
@@ -467,7 +423,6 @@ def test_killed_after_witness_with_live_group_is_unknown():
                 candidate.kill()
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
 
 
@@ -475,19 +430,29 @@ def test_non_darwin_spawn_keeps_existing_fallback(monkeypatch):
     from gateway import session_managed_worker as smw
     calls = []
     expected = object()
-    monkeypatch.setattr(smw.sys, 'platform', 'win32')
     monkeypatch.setattr(smw.subprocess, 'Popen', lambda *a, **kw: calls.append((a, kw)) or expected)
     monkeypatch.setattr(smw, '_spawn_guardian', lambda *_a, **_kw: pytest.fail('guardian on Windows'))
-    assert smw._spawn_managed_process(['worker'], close_fds=True) is expected
+    assert smw._spawn_managed_process(['worker'], platform='win32', close_fds=True) is expected
     assert calls == [((['worker'],), {'close_fds': True})]
 
 
-def test_guardian_requires_nonreaping_wait_before_spawn(monkeypatch):
+@pytest.mark.platforms("macos")
+@pytest.mark.live_system_guard_bypass
+def test_guardian_without_waitid_can_start_and_close_safely(monkeypatch, tmp_path):
     from gateway import session_managed_worker as smw
-    monkeypatch.delattr(smw.os, 'waitid')
-    monkeypatch.setattr(smw, '_GuardianPopen', lambda *_a, **_kw: pytest.fail('spawn without waitid'))
-    with pytest.raises(ManagedExecutionUnknown, match='wait_unsupported'):
-        smw._spawn_guardian(['unused'])
+    monkeypatch.delattr(smw.os, 'waitid', raising=False)
+    marker = tmp_path / 'started'
+    process = _spawn_guardian(_production_fixture_command(marker), stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **WORKER_POPEN)
+    worker = ManagedWorker(process)
+    try:
+        worker.close()
+        assert worker.group_retirement == 'GROUP_CLEAN'
+        assert not marker.exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
 
 
 def _production_fixture_command(marker):
@@ -506,22 +471,20 @@ def test_production_guardian_acquisition_waits_for_owner_adoption(tmp_path):
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **WORKER_POPEN)
     worker = ManagedWorker(process)
     try:
-        assert worker.guardian_identity == process._guardian_identity
         assert not marker.exists()
         worker.close()
         assert worker.group_retirement == 'GROUP_CLEAN'
         assert not marker.exists()
-        assert process.returncode == -9
+        assert process.returncode == 0
     finally:
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
 
 
 @pytest.mark.platforms('macos')
 @pytest.mark.live_system_guard_bypass
-@pytest.mark.parametrize('boundary', ['pre_handler', 'ready', 'identity'])
+@pytest.mark.parametrize('boundary', ['pre_ready', 'ready'])
 def test_production_guardian_cancel_before_handoff_never_starts_worker(tmp_path, monkeypatch, boundary):
     import asyncio
     import threading
@@ -532,7 +495,7 @@ def test_production_guardian_cancel_before_handoff_never_starts_worker(tmp_path,
     saved_read, saved_info = smw._guardian_read, smw._darwin_proc_info
     holder = []
     def read(*args):
-        if boundary == 'pre_handler':
+        if boundary == 'pre_ready':
             entered.set()
             assert release.wait(5)
         value = saved_read(*args)
@@ -542,16 +505,13 @@ def test_production_guardian_cancel_before_handoff_never_starts_worker(tmp_path,
         return value
     def info(*args):
         value = saved_info(*args)
-        if boundary == 'identity' and not entered.is_set():
-            entered.set()
-            assert release.wait(5)
         return value
     monkeypatch.setattr(smw, '_guardian_read', read)
     monkeypatch.setattr(smw, '_darwin_proc_info', info)
     def spawn():
         command = _production_fixture_command(marker)
-        if boundary == 'pre_handler':
-            gate = tmp_path / 'install-handlers'
+        if boundary == 'pre_ready':
+            gate = tmp_path / 'ready-gate'
             command[2] = (f"import pathlib,time; gate=pathlib.Path({str(gate)!r})\n"
                           "while not gate.exists(): time.sleep(.01)\n" + command[2])
         process = _spawn_guardian(command, stdin=subprocess.PIPE,
@@ -562,22 +522,21 @@ def test_production_guardian_cancel_before_handoff_never_starts_worker(tmp_path,
         task = asyncio.create_task(acquire_process(spawn))
         assert await asyncio.to_thread(entered.wait, 5)
         task.cancel()
-        if boundary == 'pre_handler':
-            (tmp_path / 'install-handlers').touch()
+        if boundary == 'pre_ready':
+            (tmp_path / 'ready-gate').touch()
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        await asyncio.to_thread(wait_until, lambda: holder and getattr(holder[0], '_guardian_proved', False),
+        await asyncio.to_thread(wait_until, lambda: holder and holder[0].poll() is not None,
                                 12, .02, 'cancelled ready guardian reaped')
     try:
         asyncio.run(run())
         assert not marker.exists()
-        assert holder[0].returncode == -9
+        assert holder[0].returncode == 0
     finally:
         release.set()
         if holder and holder[0].poll() is None:
             holder[0].kill()
-            holder[0]._guardian_reap_allowed = True
             holder[0].wait(timeout=5)
 
 
@@ -596,7 +555,6 @@ def test_production_guardian_partial_startup_is_reaped(monkeypatch):
         _spawn_guardian([sys.executable, '-c', 'pass'], stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **WORKER_POPEN)
     assert len(processes) == 1 and processes[0].returncode is not None
-    assert processes[0]._guardian_reap_allowed
     with pytest.raises(FileNotFoundError):
         _spawn_guardian(['/definitely-not-a-real-guardian-executable'], stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **WORKER_POPEN)
@@ -621,7 +579,7 @@ def test_production_guardian_normal_payload_and_external_death(tmp_path):
         with pytest.raises(ManagedExecutionUnknown):
             worker.close()
         assert worker.group_retirement == 'UNKNOWN'
-        assert process.returncode == -9  # reaped after WNOWAIT despite inconclusive cleanup
+        assert process.returncode == -9  # supervisor was externally killed
         assert child.is_running()
     finally:
         if child is not None:
@@ -630,7 +588,6 @@ def test_production_guardian_normal_payload_and_external_death(tmp_path):
                 child.kill()
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
 
 
@@ -645,17 +602,16 @@ def test_production_guardian_bad_witness_reaps_without_claiming_clean(tmp_path):
         process._guardian_witness.sendall(b'G' + process._guardian_nonce)
         wait_until(marker.exists, timeout=5, what='fake payload starts')
         process._guardian_nonce = b'x' * 32
-        with pytest.raises(ManagedExecutionUnknown, match='witness_unknown'):
+        with pytest.raises(ManagedExecutionUnknown, match='group_unknown'):
             worker.close()
         assert worker.group_retirement == 'UNKNOWN'
-        assert process.returncode == -9
-        assert not getattr(process, '_guardian_proved', False)
-        with pytest.raises(ManagedExecutionUnknown, match='witness_unknown'):
+        assert process.returncode == 0
+        assert worker.group_retirement == 'UNKNOWN'
+        with pytest.raises(ManagedExecutionUnknown, match='group_unknown'):
             worker.close()
     finally:
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
 
 
@@ -674,15 +630,14 @@ def test_pipe_teardown_continues_after_stdin_close_failure():
     assert events == ['stdin', 'stdout', 'stderr']
 
 
-def test_guardian_reap_requires_exact_exited_child():
+def test_unknown_snapshot_never_reaps_worker(monkeypatch):
     from types import SimpleNamespace
-    from gateway.session_managed_worker import _reap_observed_guardian
-    process = SimpleNamespace(pid=123, wait=lambda **_kw: pytest.fail('reap without exact waitid'))
-    for result in (None, SimpleNamespace(si_pid=124, si_code=os.CLD_KILLED),
-                   SimpleNamespace(si_pid=123, si_code=os.CLD_STOPPED)):
-        with pytest.raises(ManagedExecutionUnknown, match='reap_unknown'):
-            _reap_observed_guardian(process, result)
-        assert not getattr(process, '_guardian_reap_allowed', False)
+    from agent import managed_worker as mw
+    child = SimpleNamespace(pid=123, wait=lambda **_kw: pytest.fail('reap after unknown snapshot'))
+    monkeypatch.setattr(mw, '_guardian_members',
+                        lambda _pid: (_ for _ in ()).throw(RuntimeError('guardian_group_unknown')))
+    with pytest.raises(RuntimeError, match='guardian_group_unknown'):
+        mw._guardian_retire(child)
 
 
 @pytest.mark.platforms('macos')
@@ -697,16 +652,18 @@ def test_production_guardian_normal_payload_exit_and_exact_reap(tmp_path):
     try:
         process._guardian_witness.sendall(b'G' + process._guardian_nonce)
         wait_until(marker.exists, timeout=5, what='fake payload completes')
-        wait_until(lambda: not psutil.Process(process.pid).children(), timeout=5, what='payload reaped')
+        wait_until(lambda: any(_gone(p.pid) for p in psutil.Process(process.pid).children()),
+                   timeout=5, what='payload remains pinned')
         assert process.poll() is None
+        started = time.monotonic()
         worker.close()
-        assert worker.group_retirement == 'GROUP_CLEAN' and process.returncode == -9
+        assert time.monotonic() - started < 1.5  # no fixed TERM grace for an empty group
+        assert worker.group_retirement == 'GROUP_CLEAN' and process.returncode == 0
         worker.close()
-        assert process.wait(timeout=1) == -9
+        assert process.wait(timeout=1) == 0
     finally:
         if process.poll() is None:
             process.kill()
-        process._guardian_reap_allowed = True
         process.wait(timeout=5)
 
 
@@ -721,8 +678,8 @@ def test_production_guardian_rejects_forged_readiness_and_reaps(monkeypatch):
         processes.append(process)
         return process
     monkeypatch.setattr(smw, '_GuardianPopen', record)
-    program = ("import socket,sys,time; s=socket.socket(fileno=int(sys.argv[1])); "
-               "s.recv(32); s.sendall(b'R'+b'x'*32); time.sleep(120)")
+    program = ("import socket,sys; s=socket.socket(fileno=int(sys.argv[1])); "
+               "s.recv(32); s.sendall(b'R'+b'x'*32); s.recv(1)")
     try:
         with pytest.raises(ManagedExecutionUnknown, match='handshake_unknown'):
             _spawn_guardian([sys.executable, '-c', program], stdin=subprocess.PIPE,
@@ -733,7 +690,6 @@ def test_production_guardian_rejects_forged_readiness_and_reaps(monkeypatch):
             process = processes[0]
             if process.poll() is None:
                 process.kill()
-            process._guardian_reap_allowed = True
             process.wait(timeout=5)
             for stream in (process.stdin, process.stdout, process.stderr):
                 if stream is not None:
@@ -741,3 +697,71 @@ def test_production_guardian_rejects_forged_readiness_and_reaps(monkeypatch):
             witness = getattr(process, '_guardian_witness', None)
             if witness is not None:
                 witness.close()
+
+
+@pytest.mark.platforms('macos')
+@pytest.mark.live_system_guard_bypass
+def test_gateway_broad_reaper_cannot_reap_supervisor_worker():
+    # Isolate waitpid(-1) in a disposable owner so it cannot reap the test runner's children.
+    program = """
+import os, psutil, subprocess, sys, threading, time
+from gateway.session_managed_worker import _spawn_guardian, ManagedWorker, WORKER_POPEN
+from hermes_cli.kanban_db_dispatch import reap_worker_zombies
+guardian = ("import os,sys,psutil; from agent.managed_worker import guardian; "
+            "sys.exit(guardian(os.getppid(),psutil.Process(os.getppid()).create_time(),"
+            "[sys.executable,'-c',sys.argv[1]],int(sys.argv[2])))")
+payload = "import os; print(os.getpid(),flush=True)"
+process = _spawn_guardian([sys.executable,'-c',guardian,payload], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,**WORKER_POPEN)
+worker = ManagedWorker(process)
+done = threading.Event()
+reaped = []
+ticks = []
+def sweep():
+    while not done.wait(.001):
+        ticks.append(1)
+        reaped.extend(reap_worker_zombies())
+thread = threading.Thread(target=sweep)
+thread.start()
+try:
+    process._guardian_witness.sendall(b'G'+process._guardian_nonce)
+    pid = int(process.stdout.readline())
+    deadline=time.monotonic()+5
+    while time.monotonic()<deadline:
+        try:
+            if psutil.Process(pid).status()==psutil.STATUS_ZOMBIE:
+                break
+        except psutil.NoSuchProcess:
+            raise AssertionError('worker reaped before proof')
+        time.sleep(.01)
+    else:
+        raise AssertionError('worker not observed as zombie')
+    assert psutil.Process(pid).ppid()==process.pid
+    assert ticks and pid not in reaped
+    before = len(ticks)
+    worker.close()
+    assert worker.group_retirement=='GROUP_CLEAN'
+    assert len(ticks)>before and pid not in reaped
+finally:
+    done.set(); thread.join(timeout=3)
+    if process.poll() is None:
+        process.kill()
+    process.wait(timeout=3)
+"""
+    completed = subprocess.run([sys.executable, '-c', program], capture_output=True, text=True, timeout=20, check=False)
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_guardian_alone_skips_term_grace(monkeypatch):
+    import signal
+    from types import SimpleNamespace
+    from agent import managed_worker as mw
+    snapshots = iter([(frozenset({123}), {123}), (frozenset({123}), set()), (frozenset({123}), set())])
+    signals, sleeps = [], []
+    child = SimpleNamespace(pid=123, wait=lambda **_kw: 0)
+    monkeypatch.setattr(mw, '_guardian_members', lambda _pid: next(snapshots))
+    monkeypatch.setattr(os, 'killpg', lambda *args: signals.append(args))
+    monkeypatch.setattr(time, 'sleep', lambda seconds: sleeps.append(seconds))
+    assert mw._guardian_retire(child)
+    assert signals == [(123, signal.SIGKILL)]
+    assert 2 not in sleeps

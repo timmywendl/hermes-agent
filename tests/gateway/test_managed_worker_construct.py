@@ -98,7 +98,7 @@ def test_validated_external_review_executes_without_model_agent(tmp_path, monkey
     monkeypatch.setattr(approval_context, 'set_current_session_key', lambda *_: None)
     monkeypatch.setattr(title_generator, 'wait_for_title_upgrades', lambda: None)
 
-    def review(turn_agent, _frame, history):
+    def review(turn_agent, _frame, history, **_kwargs):
         assert turn_agent is (None if model_free else agent) and history == []
         events.append('review')
         return {'final_response': 'reviewed'}
@@ -375,3 +375,85 @@ def test_cleanup_unknown_preserves_only_durable_finished_result_and_unregisters(
     assert ('send', {'type': 'finish'}) in events
     assert ('close', None) in events
     assert not authority._managed_workers and not authority.adopted
+
+
+@pytest.mark.asyncio
+async def test_pre_reservation_failure_settles_and_next_admission_runs(owner, monkeypatch):
+    from gateway import session_finite, session_kanban, session_managed_worker as smw, session_worker_spawn
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    from gateway.session_authority import LiveSession
+    from gateway.session_contract import SessionRef
+    from hermes_state_runtime import admit_session_input, get_session_admission
+
+    owner.db.create_session('s', source='telegram')
+    owner.sessions['s'] = LiveSession(SessionSource(Platform.TELEGRAM, 'fixture'), 'route')
+    ref = SessionRef(owner.profile_id, 's')
+    rows = [admit_session_input(owner.db, epoch=owner.epoch, principal_id='human', session_id='s',
+            request_id=name, payload={'text': name}) for name in ('first', 'second')]
+    async def acquire(*_a, **_kw):
+        raise smw.ManagedExecutionUnknown('fixture_handshake_unknown')
+    async def execute(authority, current, row):
+        if row['admission_id'] == rows[0]['admission_id']:
+            return await smw.execute_managed(authority, current, row, object())
+        return 'second completed'
+    monkeypatch.setattr(session_kanban, 'check_board_execution', lambda *_a, **_kw: None)
+    monkeypatch.setattr(smw, '_worker_env', lambda *_a: None)
+    monkeypatch.setattr(session_worker_spawn, 'acquire_process', acquire)
+    monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
+    await owner._drain(ref)
+    first, second = [get_session_admission(owner.db, admission_id=row['admission_id']) for row in rows]
+    assert first['status'] == 'terminal' and first['outcome'] == 'failed'
+    assert second['status'] == 'terminal' and second['outcome'] == 'completed'
+
+
+@pytest.mark.platforms('macos')
+@pytest.mark.live_system_guard_bypass
+def test_execute_managed_production_guardian_argv_with_fake_payload(tmp_path, monkeypatch):
+    from gateway import session_kanban, session_managed_worker as smw, session_managed_worker_log
+    from gateway import session_runtime_workers
+    from gateway.session_worker_reservation import verify_worker_identity
+    site = tmp_path / 'sitecustomize.py'
+    site.write_text("""
+import json, os, runpy, sys
+original = runpy._run_module_as_main
+def run(name, alter_argv=True):
+    if name == 'agent.managed_worker' and '--guardian' not in sys.argv:
+        import psutil
+        proc = psutil.Process()
+        def send(**v):
+            sys.stdout.write(json.dumps(v) + '\\n'); sys.stdout.flush()
+        send(type='hello', pid=os.getpid(), birth=proc.create_time(), ancestors=[p.pid for p in proc.parents()[:3]])
+        json.loads(sys.stdin.readline())
+        send(type='ready', pid=os.getpid())
+        send(type='result', result={'final_response': 'fake completed'})
+        assert json.loads(sys.stdin.readline()) == {'type': 'finish'}
+        send(type='finished')
+        return
+    return original(name, alter_argv)
+runpy._run_module_as_main = run
+""")
+    events = []
+    live = SimpleNamespace(event_stream=SimpleNamespace(lock=threading.RLock()),
+                           controls=SimpleNamespace(snapshot=lambda *_a: None))
+    authority = SimpleNamespace(profile_id='fixture', sessions={'s': live}, executing={'s': 3},
+                                pending_results={}, adopted={})
+    authority.adopt_agent = lambda sid, gen, worker: authority.adopted.update({sid: (gen, worker)})
+    row = {'admission_id': 'a', 'generation': 3, 'principal_id': 'p', 'payload': {'text': 'fixture'}}
+    ref = SimpleNamespace(session_id='s')
+    env = os.environ.copy()
+    env['PYTHONPATH'] = str(tmp_path) + os.pathsep + str(Path(__file__).resolve().parents[2])
+    monkeypatch.setattr(smw, '_worker_env', lambda *_a: env)
+    monkeypatch.setattr(smw, '_bootstrap', lambda *_a: {'api_key': None})
+    monkeypatch.setattr(session_kanban, 'check_board_execution', lambda *_a, **_kw: None)
+    monkeypatch.setattr(session_managed_worker_log, 'worker_log_path', lambda *_a: None)
+    async def reserve(_authority, write):
+        process, hello = write.keywords['process'], write.keywords['hello']
+        pid, birth = verify_worker_identity(process, hello)
+        events.append(('reserved', process.args, pid))
+        return {'pid': pid, 'birth': birth, 'secret': 'fixture'}
+    monkeypatch.setattr(session_runtime_workers, 'tracked_write', reserve)
+    assert asyncio.run(smw.execute_managed(authority, ref, row, object())) == 'fake completed'
+    assert authority.pending_results['a']['result']['final_response'] == 'fake completed'
+    assert events and events[0][1][1:4] == ['-m', 'agent.managed_worker', '--guardian']
+    assert authority.adopted == {} and authority._managed_workers == {}

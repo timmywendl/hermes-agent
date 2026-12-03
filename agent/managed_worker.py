@@ -139,8 +139,8 @@ ORPHAN_GRACE_SECONDS = 10
 
 
 def _die_with_owner():
-    """Then end this worker and, on POSIX, every descendant still in its process group: the owner
-    spawns it as a group leader (``start_new_session``). Tools that open their own session (the
+    """Then end this worker and, on POSIX, every descendant still in its process group: the
+    owner or its Guardian supervisor starts it as a group leader. Tools that open their own session (the
     terminal tool, background processes meant to outlive the turn) are not in it. Never a group
     this process does not lead."""
     def kill():
@@ -316,7 +316,7 @@ def execute(frame, channel):
         raise RuntimeError('stale_epoch')
     store = RuntimeSessionStore(rpc, scope, outbox_dir(frame['home'], scope['execution_id']), adopted)
     from gateway.session_kanban import bind_worker_context
-    bind_worker_context(frame)
+    model_free_review = bind_worker_context(frame)
     # Background processes a previous admission of this session started outlive that worker
     # (F24); adopt them so process_manage in this turn can poll and kill them.
     from tools.process_registry import process_registry
@@ -325,43 +325,45 @@ def execute(frame, channel):
     from gateway.session_policy import restore_policy, policy_scope, register_worker_hooks
     policy = restore_policy(frame['policy'])
     register_worker_hooks(policy)
-    discover_profile_mcp(policy)
-    from run_agent import AIAgent
+    if not model_free_review:
+        discover_profile_mcp(policy)
     from tools.approval import register_gateway_notify, unregister_gateway_notify
     from tools.approval_context import set_current_session_key
     set_current_session_key(frame['route'])
     os.environ['HERMES_GATEWAY_SESSION'] = '1'
-    from gateway.session_worker_construct import checkpoint_agent_kwargs, construct_kwargs, routing_agent_kwargs
-    construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
     controls = WorkerControls(channel, frame['route'])
     register_gateway_notify(frame['route'], controls.approval)
     agent = None
     try:
         with policy_scope(policy):
-            agent = _construct_agent(frame, AIAgent, model=policy.model, **_agent_runtime_route(frame, policy), base_url=policy.base_url,
-                api_key=frame['api_key'], session_db=store, session_id=scope['session_id'],
-                enabled_toolsets=list(policy.toolsets), max_iterations=policy.max_turns,
-                # A delegated child needs its own owner-registered execution, which this single-turn
-                # worker cannot reserve; never offer a tool whose only outcome here is a refusal.
-                disabled_toolsets=list(WORKER_DISABLED_TOOLSETS),
-                reasoning_config=policy.reasoning_config,
-                # ``tool`` / ``oneshot`` are storage labels for a CLI-surface agent (session_policy.SURFACES).
-                platform=policy.platform if policy.source in ('tool', 'oneshot') else policy.source,
-                gateway_session_key=frame['route'], user_id=frame['user_id'], chat_id=frame['chat_id'],
-                skip_context_files=policy.ignore_rules, load_soul_identity=not policy.ignore_rules,
-                skip_memory=policy.ignore_rules, skip_background_review=True, quiet_mode=True,
-                pass_session_id=policy.pass_session_id,
-                **checkpoint_agent_kwargs(policy.config()), **construct,
-                **routing_agent_kwargs(policy.config(), policy.model, policy.provider, policy.base_url),
-                stream_delta_callback=lambda text: channel.send('delta', text=text) if text else None,
-                clarify_callback=controls.clarify,
-                tool_start_callback=lambda call_id, name, args: channel.send('tool.start', **tool_frame(call_id, name, args)),
-                tool_complete_callback=lambda call_id, name, args, result: channel.send('tool.complete',
-                                                                                         **tool_frame(call_id, name, args, result)))
-            controls.agent = agent
-            if controls.stopped.is_set():
-                from agent.interrupt_compat import request_hard_interrupt
-                request_hard_interrupt(agent)
+            if not model_free_review:
+                from run_agent import AIAgent
+                from gateway.session_worker_construct import checkpoint_agent_kwargs, construct_kwargs, routing_agent_kwargs
+                construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
+                agent = _construct_agent(frame, AIAgent, model=policy.model, **_agent_runtime_route(frame, policy), base_url=policy.base_url,
+                    api_key=frame['api_key'], session_db=store, session_id=scope['session_id'],
+                    enabled_toolsets=list(policy.toolsets), max_iterations=policy.max_turns,
+                    # A delegated child needs its own owner-registered execution, which this single-turn
+                    # worker cannot reserve; never offer a tool whose only outcome here is a refusal.
+                    disabled_toolsets=list(WORKER_DISABLED_TOOLSETS),
+                    reasoning_config=policy.reasoning_config,
+                    # ``tool`` / ``oneshot`` are storage labels for a CLI-surface agent (session_policy.SURFACES).
+                    platform=policy.platform if policy.source in ('tool', 'oneshot') else policy.source,
+                    gateway_session_key=frame['route'], user_id=frame['user_id'], chat_id=frame['chat_id'],
+                    skip_context_files=policy.ignore_rules, load_soul_identity=not policy.ignore_rules,
+                    skip_memory=policy.ignore_rules, skip_background_review=True, quiet_mode=True,
+                    pass_session_id=policy.pass_session_id,
+                    **checkpoint_agent_kwargs(policy.config()), **construct,
+                    **routing_agent_kwargs(policy.config(), policy.model, policy.provider, policy.base_url),
+                    stream_delta_callback=lambda text: channel.send('delta', text=text) if text else None,
+                    clarify_callback=controls.clarify,
+                    tool_start_callback=lambda call_id, name, args: channel.send('tool.start', **tool_frame(call_id, name, args)),
+                    tool_complete_callback=lambda call_id, name, args, result: channel.send('tool.complete',
+                                                                                             **tool_frame(call_id, name, args, result)))
+                controls.agent = agent
+                if controls.stopped.is_set():
+                    from agent.interrupt_compat import request_hard_interrupt
+                    request_hard_interrupt(agent)
             channel.send('ready', pid=os.getpid())
             history = store.get_messages_as_conversation(scope['session_id'])
             from gateway.session_kanban import run_worker_turns
@@ -375,11 +377,15 @@ def execute(frame, channel):
                 frame = {**frame, 'text': content}
             before = (getattr(agent, 'session_prompt_tokens', 0) or 0,
                       getattr(agent, 'session_completion_tokens', 0) or 0)
-            result = run_worker_turns(agent, frame, history)
+            if model_free_review:
+                result = run_worker_turns(agent, frame, history, stop_event=controls.stopped)
+            else:
+                result = run_worker_turns(agent, frame, history)
             result['_turn_input_tokens'] = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
             result['_turn_output_tokens'] = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
-            retire_agent(agent)
-            agent = None
+            if agent is not None:
+                retire_agent(agent)
+                agent = None
             # The auto-title thread bills through this store from a daemon thread; a title landing
             # after execution.finish is a stale_generation write that fails the close-time flush.
             from agent.title_generator import wait_for_title_upgrades
@@ -459,6 +465,114 @@ def hello():
     return {'pid': me.pid, 'birth': me.create_time(), 'ancestors': [p.pid for p in me.parents()[:3]]}
 
 
+def _guardian_read_socket(witness, size):
+    data = b''
+    while len(data) < size:
+        part = witness.recv(size - len(data))
+        if not part:
+            return b''
+        data += part
+    return data
+
+
+def _guardian_members(pgid):
+    """The unreaped direct child pins pgid; classify every other member."""
+    import errno
+    from gateway.session_managed_worker import _darwin_proc_info, _guardian_group_snapshot
+    members = _guardian_group_snapshot(pgid)
+    if pgid not in members:
+        raise RuntimeError('guardian_group_unknown')
+    live = set()
+    for pid in members:
+        try:
+            info = _darwin_proc_info(pid)
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                continue
+            raise
+        if info.pgid != pgid:
+            raise RuntimeError('guardian_group_unknown')
+        live.add(pid)
+    return members, live
+
+
+def _guardian_retire(child):
+    """Retire a pinned worker group before reaping its direct-child leader."""
+    import signal
+    import time
+    pgid = child.pid
+    _, live = _guardian_members(pgid)
+    if live - {pgid}:
+        try:
+            os.killpg(pgid, signal.SIGTERM)  # windows-footgun: ok — supervisor runs on Darwin
+        except ProcessLookupError:
+            pass
+        time.sleep(2)
+        _, live = _guardian_members(pgid)
+    if live:
+        try:
+            os.killpg(pgid, signal.SIGKILL)  # windows-footgun: ok — supervisor runs on Darwin
+        except ProcessLookupError:
+            pass
+    previous = None
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        members, live = _guardian_members(pgid)
+        if not live and members == previous:
+            child.wait(timeout=2)
+            return True
+        previous = members if not live else None
+        time.sleep(.02)
+    return False
+
+
+def guardian(owner_pid, owner_birth, command, witness_fd):
+    """Supervise a Worker-owned group; only this process can reap the Worker."""
+    import socket
+    import subprocess
+    import psutil
+    try:
+        owner = psutil.Process(owner_pid)
+        if owner.create_time() != owner_birth or os.getppid() != owner_pid:
+            return 1
+    except psutil.Error:
+        return 1
+    witness = socket.socket(fileno=witness_fd)
+    witness.settimeout(60)
+    nonce = _guardian_read_socket(witness, 32)
+    if len(nonce) != 32:
+        return 1
+    witness.sendall(b'R' + nonce)
+    start = _guardian_read_socket(witness, 33)
+    if start == b'S' + nonce:
+        witness.sendall(b'C' + nonce)
+    elif start == b'G' + nonce:
+        child = subprocess.Popen(command, close_fds=True, start_new_session=True)
+        for fd in (0, 1, 2):
+            os.close(fd)
+        try:
+            witness.settimeout(None)
+            request = _guardian_read_socket(witness, 33)  # shutdown or owner EOF
+        except OSError:
+            request = b''
+        try:
+            clean = _guardian_retire(child) and request == b'S' + nonce
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            clean = False
+        try:
+            witness.sendall((b'C' if clean else b'U') + nonce)
+        except OSError:
+            return 1
+    else:
+        return 1
+    witness.settimeout(5)
+    try:
+        _guardian_read_socket(witness, 33)  # owner ACK; no proof depends on supervisor wait
+    except OSError:
+        pass
+    return 0
+
+
 def main():
     channel = WorkerChannel(os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0))  # windows-footgun: ok — binary frames
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -483,4 +597,7 @@ def main():
 
 
 if __name__ == '__main__':
+    if len(sys.argv) == 5 and sys.argv[1] == '--guardian':
+        raise SystemExit(guardian(int(sys.argv[2]), float(sys.argv[3]),
+                                  [sys.executable, '-m', 'agent.managed_worker'], int(sys.argv[4])))
     raise SystemExit(main())

@@ -520,7 +520,7 @@ def bind_worker_context(frame):
     import os
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
-        return
+        return False
     if frame['policy']['source'] != 'kanban':
         raise ValueError('invalid_kanban_policy')
     env = {'HERMES_KANBAN_TASK': context['task_id'], 'HERMES_KANBAN_BOARD': context['board'],
@@ -546,7 +546,7 @@ def bind_worker_context(frame):
             if execution_grant is not None:
                 from hermes_cli import kanban_execution_grant as keg
 
-                grant, _phase = keg.validate_run_receipt(conn, execution_grant)
+                grant, phase = keg.validate_run_receipt(conn, execution_grant)
                 _require_execution_receipt_matches_claim(
                     execution_grant,
                     context,
@@ -564,9 +564,16 @@ def bind_worker_context(frame):
                     or task.claim_lock != context['claim_lock']):
                 raise RuntimeStoreError('stale_kanban_claim')
             from hermes_cli.kanban_pr_acceptance_store import wave2_enabled
-            if (kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review'
-                    and wave2_enabled(conn, task.id)):
+            external_review = (kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review'
+                               and wave2_enabled(conn, task.id))
+            if external_review:
                 _claude_review_config(context)
+            model_free = bool(execution_grant is not None and external_review)
+            if model_free and (phase['name'] != 'reviewer' or phase['lane'] != 'review'
+                               or phase['assignee'] != task.assignee
+                               or context.get('profile') != phase['assignee']
+                               or context.get('execution_reviewer') != phase['assignee']):
+                raise RuntimeStoreError('unknown_execution')
             # The dispatcher's spawned worker stays the run's pid (reclaim, timeout and operator
             # kills target it; ``_watch_submitter`` ties this interpreter's life to it). The bound
             # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.
@@ -590,6 +597,7 @@ def bind_worker_context(frame):
     _watch_submitter(Path(context['db']), context['run_id'])
     os.environ.update(env)
     os.chdir(context['workspace'])
+    return model_free
 
 
 _TURNS_DONE = threading.Event()
@@ -615,17 +623,18 @@ def _watch_submitter(db, run_id):
     threading.Thread(target=watch, name='kanban-submitter-watch', daemon=True).start()
 
 
-def run_worker_turns(agent, frame, history):
+def run_worker_turns(agent, frame, history, stop_event=None):
     from gateway.session_managed_worker import worker_turn_scope
     from gateway.session_surface import arm_surface_turn
     with worker_turn_scope(frame):
         # The agent consumes explicit one-turn attributes, not the ContextVar: arm them exactly as
         # the in-process runner does (voice route marker + surface note on the user message).
-        arm_surface_turn(agent)
-        return _run_worker_turns(agent, frame, history)
+        if agent is not None:
+            arm_surface_turn(agent)
+        return _run_worker_turns(agent, frame, history, stop_event)
 
 
-def _run_worker_turns(agent, frame, history):
+def _run_worker_turns(agent, frame, history, stop_event=None):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
         from gateway.session_display import worker_display_kwargs
@@ -635,7 +644,8 @@ def _run_worker_turns(agent, frame, history):
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output = 1, ''
     try:
-        result = _run_task_turns(agent, frame, history, context)
+        result = (_run_task_turns(agent, frame, history, context, stop_event)
+                  if stop_event is not None else _run_task_turns(agent, frame, history, context))
         code = turn_exit_code(result, kanban_worker=True)
         last_output = str(result.get('final_response') or '')[-500:] if isinstance(result, dict) else ''
         return result
@@ -1264,14 +1274,92 @@ def _check_review_candidate(workspace, handoff, assignee):
     return base
 
 
-def _claude_verdict(context, handoff, base):
+class _ReviewInterrupted(Exception):
+    """Stop was admitted before a review verdict could be applied."""
+
+
+def _stop_review_process(process):
+    import subprocess
+    import psutil
+    try:
+        descendants = psutil.Process(process.pid).children(recursive=True)
+    except psutil.Error:
+        descendants = []
+    for child in reversed(descendants):
+        try:
+            child.terminate()
+        except psutil.Error:
+            pass
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        pass
+    psutil.wait_procs(descendants, timeout=1)
+    # wait_procs may report a reparented child gone after ECHILD even while it
+    # is still alive. Re-check each identity before the bounded escalation.
+    for child in descendants:
+        try:
+            if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                child.kill()
+        except psutil.Error:
+            pass
+    try:
+        process.communicate(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            process.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            if process.stdout is not None:
+                process.stdout.close()
+            process.wait(timeout=2)
+
+
+def _review_process(command, *, stop_event, timeout, **kwargs):
+    """Run the existing CLI with a bounded, cooperative Stop seam."""
+    import subprocess
+    import time
+    if stop_event.is_set():
+        raise _ReviewInterrupted()
+    prompt = kwargs.pop('input')
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, **kwargs)
+    deadline = time.monotonic() + timeout
+    first = True
+    try:
+        while True:
+            if stop_event.is_set():
+                _stop_review_process(process)
+                raise _ReviewInterrupted()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            try:
+                output, _ = process.communicate(input=prompt if first else None, timeout=min(.2, remaining))
+                return subprocess.CompletedProcess(command, process.returncode, output)
+            except subprocess.TimeoutExpired:
+                first = False
+    finally:
+        if process.poll() is None:
+            process.kill()
+            try:
+                process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                if process.stdout is not None:
+                    process.stdout.close()
+                process.wait(timeout=2)
+
+
+def _claude_verdict(context, handoff, base, stop_event=None):
     import tempfile
 
     with tempfile.TemporaryDirectory(prefix='hermes-review-') as directory:
-        return _claude_verdict_with_report(context, handoff, base, str(Path(directory) / 'results.xml'))
+        return _claude_verdict_with_report(context, handoff, base, str(Path(directory) / 'results.xml'), stop_event)
 
 
-def _claude_verdict_with_report(context, handoff, base, report_path):
+def _claude_verdict_with_report(context, handoff, base, report_path, stop_event=None):
     import os
     import subprocess
     from agent.skill_commands import build_preloaded_skills_prompt
@@ -1337,16 +1425,16 @@ def _claude_verdict_with_report(context, handoff, base, report_path):
         if cli_version != '2.1.323 (Claude Code)':
             raise RuntimeStoreError('kanban_claude_review_sandbox_unavailable')
         try:
-            process = subprocess.run(
-                [executable, '-p', '--verbose', '--output-format', 'stream-json', '--json-schema', json.dumps(schema),
+            command = [executable, '-p', '--verbose', '--output-format', 'stream-json', '--json-schema', json.dumps(schema),
                  '--tools', 'Read,Glob,Grep,Bash', '--allowedTools', 'Read,Glob,Grep,Bash',
                  '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
                  '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
                  '--settings', json.dumps(sandbox_policy),
-                 '--setting-sources', 'user', '--no-session-persistence', '--max-turns', '16'],
-                cwd=context['workspace'], env=env, input=prompt, encoding='utf-8',
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(seconds, 900), check=False,
-            )
+                 '--setting-sources', 'user', '--no-session-persistence', '--max-turns', '16']
+            options = dict(cwd=context['workspace'], env=env, input=prompt, encoding='utf-8',
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(seconds, 900))
+            process = (subprocess.run(command, check=False, **options) if stop_event is None
+                       else _review_process(command, stop_event=stop_event, **options))
             output, returncode = process.stdout, process.returncode
         except subprocess.TimeoutExpired as exc:
             timeout_output = exc.stdout or b''
@@ -1390,7 +1478,7 @@ def _claude_verdict_with_report(context, handoff, base, report_path):
     raise RuntimeStoreError('kanban_claude_review_failed')
 
 
-def _run_claude_review(context):
+def _run_claude_review(context, stop_event=None):
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
@@ -1411,7 +1499,12 @@ def _run_claude_review(context):
         base = _check_review_candidate(context['workspace'], handoff, context['profile'])
         if not _bound_claim_is_live(context):
             raise RuntimeStoreError('kanban_claude_review_stale_claim')
-        verdict, execution, approval_evidence_ok = _claude_verdict(context, handoff, base)
+        if stop_event is not None and stop_event.is_set():
+            raise _ReviewInterrupted()
+        verdict, execution, approval_evidence_ok = (_claude_verdict(context, handoff, base, stop_event)
+            if stop_event is not None else _claude_verdict(context, handoff, base))
+        if stop_event is not None and stop_event.is_set():
+            raise _ReviewInterrupted()
         if _check_review_candidate(context['workspace'], handoff, context['profile']) != base:
             raise RuntimeStoreError('kanban_claude_review_candidate_changed')
         if (not _bound_claim_is_live(context)
@@ -1459,9 +1552,15 @@ def _run_claude_review(context):
     return {'final_response': reason, 'completed': True}
 
 
-def _run_task_turns(agent, frame, history, context):
+def _run_task_turns(agent, frame, history, context, stop_event=None):
     if 'claude_review' in context:
-        return _run_claude_review(context)
+        try:
+            if stop_event is not None and stop_event.is_set():
+                raise _ReviewInterrupted()
+            return (_run_claude_review(context, stop_event) if stop_event is not None
+                    else _run_claude_review(context))
+        except _ReviewInterrupted:
+            return {'final_response': '', 'interrupted': True}
     from agent.skill_commands import build_preloaded_skills_prompt
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
     if missing and not loaded:

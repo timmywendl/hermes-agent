@@ -1351,7 +1351,7 @@ def list_tasks(
 
 
 def _require_board_execution_enabled() -> None:
-    # Ordinary mutations must not prepare or acquire a Board worker while D is closed.
+    # Ordinary assignment, resumption and claim paths cannot proceed while D is closed.
     # TaskExecutionGrantV1 has its own exact-target transaction and does not use these APIs.
     from hermes_cli import kanban_db_dispatch as dispatch
 
@@ -1363,8 +1363,8 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
     """Assign/reassign; raises RuntimeError while the task is running under a claim."""
     profile = _canonical_assignee(profile)
     with write_txn(conn):
-        _require_board_execution_enabled()
         _keg.assert_no_grant_sibling_mutation(conn, task_id, "assign_task")
+        _require_board_execution_enabled()
         row = conn.execute(
             "SELECT status, claim_lock, assignee FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()
@@ -2141,8 +2141,8 @@ def claim_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
-        _require_board_execution_enabled()
         _keg.assert_no_grant_sibling_mutation(conn, task_id, "claim_task")
+        _require_board_execution_enabled()
         if strict_dispatch and not _strict_claim_matches(conn, task_id, "ready", expected_assignee):
             return None
         # Single enforcement point: never ready -> running with an undone
@@ -2180,8 +2180,8 @@ def claim_review_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
-        _require_board_execution_enabled()
         _keg.assert_no_grant_sibling_mutation(conn, task_id, "claim_review_task")
+        _require_board_execution_enabled()
         if strict_dispatch and not _strict_claim_matches(conn, task_id, "review", expected_assignee):
             return None
         if not _parents_satisfied(conn, task_id):
@@ -2484,8 +2484,8 @@ def reassign_task(
 ) -> bool:
     """Reassign (None unassigns); a running task is refused unless
     ``reclaim_first`` releases its claim — the "this profile's model is broken" path."""
-    _require_board_execution_enabled()
     _keg.assert_no_grant_sibling_mutation(conn, task_id, "reassign_task")
+    _require_board_execution_enabled()
     if reclaim_first:
         # Safe to call even if nothing to reclaim.
         reclaim_task(conn, task_id, reason=reason or "reassign")
@@ -3538,6 +3538,7 @@ def promote_task(
 
     with write_txn(conn):
         _keg.assert_no_grant_sibling_mutation(conn, task_id, "promote_task")
+        _require_board_execution_enabled()
         upd = conn.execute(
             "UPDATE tasks SET status = 'ready' "
             "WHERE id = ? AND status IN ('todo', 'blocked')", (task_id,),
@@ -3584,8 +3585,8 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
     when that is where it left off), closing any leaked run first."""
     now = int(time.time())
     with write_txn(conn):
-        _require_board_execution_enabled()
         _keg.assert_no_grant_sibling_mutation(conn, task_id, "unblock_task")
+        _require_board_execution_enabled()
         resume_status = (
             _resume_status_from_events(conn, task_id)
             if _task_status(conn, task_id) == "blocked"
@@ -3633,6 +3634,7 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
     now = int(time.time())
     with write_txn(conn):
         _keg.assert_no_grant_sibling_mutation(conn, task_id, "reopen_review_task")
+        _require_board_execution_enabled()
         _reclaim_dangling_run(
             conn, task_id, statuses=("review",), now=now,
             note="invariant recovery on review reopen",

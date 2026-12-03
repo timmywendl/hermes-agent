@@ -442,7 +442,7 @@ def event_gc_sql():
     """Preserve admission and delivery evidence only for selected Wave 2 tasks."""
     return (
         "DELETE FROM task_events WHERE created_at < ? AND kind NOT IN "
-        "('created', 'decomposed', 'workspace_bound', 'task_execution_grant_issued', "
+        "('created', 'decomposed', 'workspace_bound', 'ai_colleague_inert_creation_consumed', 'task_execution_grant_issued', "
         "'task_execution_grant_consumed', 'task_execution_grant_terminal') "
         "AND task_id IN (SELECT id FROM tasks WHERE status IN ('done', 'archived')) "
         "AND (kind NOT IN ('owner_admitted', 'owner_admission_bound', 'wave2_publication_intent', 'wave2_publication_attempt', 'wave2_handoff', 'wave2_verdict') "

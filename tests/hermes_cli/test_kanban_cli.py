@@ -16,14 +16,10 @@ from hermes_cli import kanban_db_connect as kbc
 
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
-    from hermes_cli import kanban_db_dispatch as kbd
-
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    # Existing lifecycle tests exercise an explicitly enabled disposable Board.
-    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", True)
     kb.init_db()
     return home
 

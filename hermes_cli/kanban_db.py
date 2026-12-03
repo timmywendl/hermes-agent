@@ -1355,6 +1355,7 @@ def _require_board_execution_enabled() -> None:
     # TaskExecutionGrantV1 has its own exact-target transaction and does not use these APIs.
     from hermes_cli import kanban_db_dispatch as dispatch
 
+    # Only the literal enabled state is authority; absent or malformed policy fails closed.
     if getattr(dispatch, "BOARD_EXECUTION_ENABLED", None) is not True:
         raise PermissionError(dispatch.BOARD_EXECUTION_PAUSE_REASON)
 
@@ -2485,6 +2486,8 @@ def reassign_task(
     """Reassign (None unassigns); a running task is refused unless
     ``reclaim_first`` releases its claim — the "this profile's model is broken" path."""
     _keg.assert_no_grant_sibling_mutation(conn, task_id, "reassign_task")
+    # D is a source constant: check before reclaim can signal; standalone reclaim stays available.
+    # assign_task checks again in its own writer transaction.
     _require_board_execution_enabled()
     if reclaim_first:
         # Safe to call even if nothing to reclaim.

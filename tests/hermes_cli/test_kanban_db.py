@@ -23,12 +23,11 @@ from hermes_cli import kanban_db_workspace as kbw
 
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
-    """Isolated Board; existing lifecycle tests exercise the enabled policy."""
+    """Isolated HERMES_HOME with an empty kanban DB."""
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", True)
     kb.init_db()
     return home
 
@@ -2126,9 +2125,11 @@ def test_open_board_keeps_normal_assignment_unblock_and_claim(kanban_home, monke
 
 
 def test_closed_board_reassign_never_reclaims_a_running_task(kanban_home, monkeypatch):
-    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", False)
     with kbc.connect_closing() as conn:
-        task_id = kb.create_task(conn, title="running", initial_status="running")
+        monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", True)
+        task_id = kb.create_task(conn, title="running", assignee="developer")
+        assert kb.claim_task(conn, task_id, strict_dispatch=True, expected_assignee="developer")
+        monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", False)
         before = list(conn.iterdump())
         def forbidden_reclaim(*_args, **_kwargs):
             raise AssertionError("paused reassign attempted reclaim")

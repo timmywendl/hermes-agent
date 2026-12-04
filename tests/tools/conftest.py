@@ -163,3 +163,36 @@ def disable_lazy_stt_install():
     """
     with patch("tools.transcription_tools._try_lazy_install_stt", return_value=False):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _running_board_fixture_gate(request, monkeypatch):
+    """Enable legacy execution only for tests building a disposable running task."""
+    name = request.node.originalname or request.node.name
+    selected = {
+        "test_kanban_unknown_arguments.py": {"test_review_unknown_argument_rejects_before_handoff"},
+        "test_kanban_descendant_scope.py": {
+            "test_terminal_descendants_cannot_mutate_even_after_task_is_removed",
+            "test_worker_cli_cannot_use_foreign_task_to_drop_run_scope",
+        },
+        "test_delegate_kanban_isolation.py": {
+            "test_auto_heartbeat_reports_failure_without_mutating_fenced_child_board",
+            "test_delegate_child_kanban_cli_cannot_delete_parent_board",
+            "test_delegate_child_attach_url_guard_leaves_no_row_or_file",
+            "test_child_attempting_default_complete_does_not_finish_parent_or_delete_workspace",
+        },
+        "test_kanban_tools.py": {
+            "test_complete_goal_mode_rejected_by_judge",
+            "test_block_goal_mode_rejects_missing_kind",
+            "test_block_goal_mode_rejects_disallowed_kind",
+            "test_schedule_goal_mode_refused",
+        },
+    }
+    fixtures = {
+        "test_kanban_redaction.py": "worker_env",
+        "test_kanban_complete_parents_tool.py": "running_child_with_parent",
+        "test_kanban_persisted_identity.py": "board_env",
+    }
+    if (name in selected.get(request.path.name, set())
+            or fixtures.get(request.path.name) in request.fixturenames):
+        monkeypatch.setattr("hermes_cli.kanban_db_dispatch.BOARD_EXECUTION_ENABLED", True)

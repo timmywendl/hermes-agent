@@ -763,3 +763,30 @@ def _retained_engine_unit_contracts(request, monkeypatch):
             and request.node.name != 'test_board_pause_run_task_has_no_creation_resume_or_submission')
             or request.node.name == 'test_bypass_policy_routes_to_managed_worker_and_bootstrap_carries_flags'):
         monkeypatch.setattr('hermes_cli.kanban_db_dispatch.BOARD_EXECUTION_ENABLED', True)
+
+
+@pytest.fixture(autouse=True)
+def _running_board_legacy_fixture_gate(request, monkeypatch):
+    """Opt in only legacy tests that construct or reconcile running Board work."""
+    name = request.node.originalname or request.node.name
+    selected = {
+        "test_kanban_reconcile_orphans.py": {
+            "test_healthy_running_task_untouched",
+            "test_dispatch_once_reconciles_orphans",
+            "test_dispatch_once_reconcile_can_be_disabled",
+        },
+        "test_kanban_notifier.py": {
+            "test_review_requested_wakes_the_origin_session",
+            "test_review_requested_does_not_wake_a_notify_only_subscription",
+        },
+        "test_kanban_result_exit.py": {
+            "test_managed_result_persists_exact_worker_exit",
+            "test_managed_start_failure_books_the_one_shot_credential_exit",
+        },
+        "test_session_kanban_turn_recovery.py": {
+            "test_failed_turn_retries_in_place_from_frame_carrier",
+            "test_unprovable_claim_denies_retry_and_goal_continuation",
+        },
+    }
+    if name in selected.get(request.path.name, set()):
+        monkeypatch.setattr("hermes_cli.kanban_db_dispatch.BOARD_EXECUTION_ENABLED", True)

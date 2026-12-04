@@ -193,7 +193,11 @@ def test_board_pause_preserves_all_rows_before_any_tick_work(conn, journal, dry_
     ready = kb.create_task(conn, title='future work', assignee='w')
     held = kb.create_task(conn, title='uncertain work', assignee='w')
     kb.recompute_ready(conn)
-    task = kb.claim_task(conn, held, ttl_seconds=1)
+    with monkeypatch.context() as setup:
+        setup.setattr(kbd, 'BOARD_EXECUTION_ENABLED', True)
+        task = kb.claim_task(conn, held, ttl_seconds=1)
+    assert task is not None
+    assert kbd.BOARD_EXECUTION_ENABLED is False
     marker = json.dumps({'local_launch_v1': {'phase': 'STOP_UNCERTAIN'},
                          'vz_custody_v1': {'phase': 'STOP_UNCERTAIN'},
                          'managed_launch_v1': {'phase': 'STOP_UNCERTAIN'}})

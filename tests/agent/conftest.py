@@ -45,3 +45,11 @@ def _fast_retry_backoff(request, monkeypatch):
     # server-error retries don't burn real wall-clock seconds.
     from agent import retry_utils as _retry_utils
     monkeypatch.setattr(_retry_utils, "jittered_backoff", lambda *a, **k: 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _recovery_running_board_fixture_gate(request, monkeypatch):
+    if (request.path.name == "test_kanban_turn_recovery.py"
+            and ("owner_worker" in request.fixturenames
+                 or request.node.name == "test_missing_db_pin_never_resolves_an_ambient_board")):
+        monkeypatch.setattr("hermes_cli.kanban_db_dispatch.BOARD_EXECUTION_ENABLED", True)

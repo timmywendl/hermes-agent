@@ -138,3 +138,10 @@ def cron_owner(monkeypatch):
     run = owner_execution_runner()
     monkeypatch.setattr("cron.scheduler_authority.run_canonical_job", run)
     return run
+
+
+@pytest.fixture(autouse=True)
+def _assigned_worker_board_fixture_gate(request, monkeypatch):
+    if (request.path.name == "test_cron_kanban_env_isolation.py"
+            and request.node.name == "test_dispatcher_grants_only_the_assigned_worker_scope"):
+        monkeypatch.setattr("hermes_cli.kanban_db_dispatch.BOARD_EXECUTION_ENABLED", True)

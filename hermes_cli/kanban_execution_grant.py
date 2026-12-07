@@ -150,6 +150,8 @@ def dispatch_granted_target(
     from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli import kanban_db_dispatch_spawn as kbds
 
+    if getattr(kbd, "BOARD_EXECUTION_ENABLED", None) is not False:
+        raise TaskExecutionGrantError("Grant dispatch requires the global D gate to remain closed")
     result = kbd.DispatchResult()
     grant, stored_ref = _issued_record(conn, execution_grant)
     if stored_ref != _validate_reference(execution_grant) or task_id != grant["task"]["id"]:
@@ -532,10 +534,10 @@ def issue_task_execution_grant(
     now = int(time.time()) if now is None else int(now)
     ref = grant_reference(grant)
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_dispatch import BOARD_EXECUTION_ENABLED
+    from hermes_cli import kanban_db_dispatch as kbd
 
     with kb.write_txn(conn):
-        if BOARD_EXECUTION_ENABLED:
+        if getattr(kbd, "BOARD_EXECUTION_ENABLED", None) is not False:
             raise TaskExecutionGrantError("Grant issuance requires the global D gate to remain closed")
         if grant["board"] != _main_db_identity(conn):
             raise TaskExecutionGrantError("Grant Board identity changed before issuance")

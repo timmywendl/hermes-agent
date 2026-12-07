@@ -1930,3 +1930,51 @@ async def test_owner_finish_recovery_accepts_exact_grant_request_identity(
             profile_home=grant_board["tmp"],
         )
         assert observed == [grant_board["tmp"]]
+
+
+@pytest.mark.parametrize("reuse_id", [False, True])
+def test_terminal_unconsumed_grant_blocks_any_new_issuance(grant_board, reuse_id):
+    with kbc.connect_closing() as conn:
+        now = int(time.time())
+        grant, ref = _issue(conn, grant_board, now=now - 20, expires_at=now - 10)
+        assert keg.settle_expired_task_execution_grant(conn, ref, task_id=grant_board["task_id"], now=now)
+        candidate = dict(grant, issued_at=now, expires_at=now + 600)
+        if not reuse_id:
+            candidate["grant_id"] = "stage-b-fixture-grant-0002"
+        before = list(conn.iterdump())
+        with pytest.raises(keg.TaskExecutionGrantError, match="Board already contains"):
+            keg.issue_task_execution_grant(conn, candidate, now=now)
+        assert list(conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("gate", [True, None])
+def test_issuance_refuses_non_false_d_without_writes(grant_board, monkeypatch, gate):
+    with kbc.connect_closing() as conn:
+        now = int(time.time())
+        grant = keg.build_task_execution_grant(
+            conn, task_id=grant_board["task_id"], grant_id="stage-b-fixture-grant-0001",
+            issued_at=now, expires_at=now + 600, phases=_phases(), allowed_source_paths=["src/fixture.py"],
+        )
+        monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", gate)
+        before = list(conn.iterdump())
+        with pytest.raises(keg.TaskExecutionGrantError, match="D gate"):
+            keg.issue_task_execution_grant(conn, grant, now=now)
+        assert list(conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("gate", [True, None])
+def test_exact_dispatch_refuses_non_false_d_without_side_effects(grant_board, monkeypatch, gate):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", gate)
+        before = list(conn.iterdump())
+        spawned = []
+        with pytest.raises(keg.TaskExecutionGrantError, match="D gate"):
+            keg.dispatch_granted_target(
+                conn, grant_board["task_id"], execution_grant=ref,
+                spawn_fn=lambda *args: spawned.append(args), ttl_seconds=None, board=None,
+                failure_limit=3, stale_timeout_seconds=0, reconcile_orphans=True,
+                max_spawn=None, max_in_progress=None, max_in_progress_per_profile=None,
+            )
+        assert not spawned
+        assert list(conn.iterdump()) == before

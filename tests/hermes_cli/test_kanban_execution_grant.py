@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- sequential Grant regressions share the existing native Board fixture.
 """TaskExecutionGrantV1 is exact, one-shot, ordered and Board-native."""
 
 from __future__ import annotations
@@ -1930,3 +1931,193 @@ async def test_owner_finish_recovery_accepts_exact_grant_request_identity(
             profile_home=grant_board["tmp"],
         )
         assert observed == [grant_board["tmp"]]
+
+
+def _next_grant(conn, board, grant_id="stage-b-fixture-grant-next"):
+    now = int(time.time())
+    return keg.build_task_execution_grant(
+        conn, task_id=board["task_id"], grant_id=grant_id,
+        issued_at=now, expires_at=now + 600, phases=_phases(),
+        allowed_source_paths=["src/fixture.py", "tests/test_fixture.py"],
+    )
+
+
+def _expire_unconsumed(conn, board):
+    now = int(time.time())
+    grant, ref = _issue(conn, board, now=now - 20, expires_at=now - 10)
+    assert keg.settle_expired_task_execution_grant(conn, ref, task_id=board["task_id"], now=now)
+    return grant, ref
+
+
+@pytest.mark.parametrize("outcome", ["expired", "identity_drift"])
+def test_terminal_unconsumed_grant_allows_new_identity_without_changing_history(grant_board, outcome):
+    with kbc.connect_closing() as conn:
+        _expire_unconsumed(conn, grant_board)
+        if outcome == "identity_drift":
+            row = conn.execute("SELECT id, payload FROM task_events WHERE kind=?", (keg.TERMINAL_EVENT,)).fetchone()
+            payload = json.loads(row["payload"])
+            payload["outcome"] = outcome
+            conn.execute("UPDATE task_events SET payload=? WHERE id=?", (json.dumps(payload), row["id"]))
+        old = [tuple(row) for row in conn.execute(
+            "SELECT id, task_id, run_id, kind, payload FROM task_events ORDER BY id"
+        )]
+        new = _next_grant(conn, grant_board)
+        ref = keg.issue_task_execution_grant(conn, new)
+        assert ref == keg.grant_reference(new)
+        assert [tuple(row) for row in conn.execute(
+            "SELECT id, task_id, run_id, kind, payload FROM task_events WHERE id <= ? ORDER BY id",
+            (old[-1][0],),
+        )] == old
+        assert keg.active_task_execution_grant(conn)[1] == ref
+        assert conn.execute("SELECT count(*) FROM task_events WHERE kind=?", (keg.ISSUED_EVENT,)).fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("condition", ["active", "same_id", "bad_issued", "missing_terminal",
+                                      "duplicate_terminal", "bad_terminal", "unknown_terminal",
+                                      "unknown_integrity", "orphan_receipt"])
+def test_prior_grant_uncertainty_refuses_new_issuance_without_writes(grant_board, condition):
+    with kbc.connect_closing() as conn:
+        if condition == "active":
+            _issue(conn, grant_board)
+        else:
+            _expire_unconsumed(conn, grant_board)
+        new = _next_grant(conn, grant_board,
+                          "stage-b-fixture-grant-0001" if condition == "same_id"
+                          else "stage-b-fixture-grant-next")
+        if condition == "bad_issued":
+            conn.execute("UPDATE task_events SET payload='{' WHERE kind=?", (keg.ISSUED_EVENT,))
+        if condition == "missing_terminal":
+            conn.execute("DELETE FROM task_events WHERE kind=?", (keg.TERMINAL_EVENT,))
+        if condition == "duplicate_terminal":
+            row = conn.execute("SELECT task_id, payload FROM task_events WHERE kind=?", (keg.TERMINAL_EVENT,)).fetchone()
+            kb._append_event(conn, row["task_id"], keg.TERMINAL_EVENT, json.loads(row["payload"]))
+        if condition in ("bad_terminal", "unknown_terminal", "unknown_integrity"):
+            row = conn.execute("SELECT id, payload FROM task_events WHERE kind=?", (keg.TERMINAL_EVENT,)).fetchone()
+            payload = json.loads(row["payload"])
+            if condition == "bad_terminal":
+                payload["phase_index"] = "invalid"
+            elif condition == "unknown_terminal":
+                payload["outcome"] = "UNKNOWN"
+            else:
+                payload["receipt_integrity"] = "unknown"
+            conn.execute("UPDATE task_events SET payload=? WHERE id=?", (json.dumps(payload), row["id"]))
+        if condition == "orphan_receipt":
+            kb._append_event(conn, grant_board["task_id"], keg.CONSUMED_EVENT,
+                             {"grant_id": "unknown-grant", "digest": "f" * 64})
+        before = list(conn.iterdump())
+        with pytest.raises(keg.TaskExecutionGrantError):
+            keg.issue_task_execution_grant(conn, new)
+        assert list(conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("condition", ["no_proof", "live_run", "owner_custody", "unknown_status"])
+def test_prior_consumed_run_without_retirement_evidence_refuses_new_grant(grant_board, condition):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        task, receipt = keg.consume_task_execution_grant(conn, ref, task_id=grant_board["task_id"])
+        with kb.write_txn(conn):
+            assert keg.mark_terminal(conn, receipt, outcome="fixture_stop")
+            conn.execute("UPDATE task_runs SET status='completed', outcome='completed', ended_at=1 WHERE id=?",
+                         (receipt["run_id"],))
+            conn.execute("UPDATE tasks SET status='blocked', assignee=NULL, current_run_id=NULL, "
+                         "claim_lock=NULL, claim_expires=NULL "
+                         "WHERE id=?", (task.id,))
+            if condition != "no_proof":
+                kb._append_event(conn, task.id, "terminal_worker_reaped", {
+                    "pid": 424242, "worker_started_at": "fixture-fingerprint", "already_gone": True,
+                }, run_id=receipt["run_id"])
+            if condition == "live_run":
+                conn.execute("UPDATE task_runs SET worker_pid=424242, worker_started_at='fixture' WHERE id=?",
+                             (receipt["run_id"],))
+            elif condition == "owner_custody":
+                kb._append_event(conn, task.id, "owner_admitted", {"fixture": True}, run_id=receipt["run_id"])
+            elif condition == "unknown_status":
+                conn.execute("UPDATE task_runs SET status='unknown' WHERE id=?", (receipt["run_id"],))
+        new = _next_grant(conn, grant_board)
+        before = list(conn.iterdump())
+        with pytest.raises(keg.TaskExecutionGrantError):
+            keg.issue_task_execution_grant(conn, new)
+        assert list(conn.iterdump()) == before
+
+
+def test_new_identity_drift_after_terminal_grant_refuses_without_writes(grant_board):
+    with kbc.connect_closing() as conn:
+        _expire_unconsumed(conn, grant_board)
+        new = _next_grant(conn, grant_board)
+        conn.execute("UPDATE tasks SET title='changed' WHERE id=?", (grant_board["task_id"],))
+        before = list(conn.iterdump())
+        with pytest.raises(keg.TaskExecutionGrantError, match="identity changed"):
+            keg.issue_task_execution_grant(conn, new)
+        assert list(conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("gate", [True, None])
+def test_grant_issuance_refuses_non_false_d_without_writes(grant_board, monkeypatch, gate):
+    with kbc.connect_closing() as conn:
+        grant = _next_grant(conn, grant_board)
+        monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", gate)
+        before = list(conn.iterdump())
+        with pytest.raises(keg.TaskExecutionGrantError, match="D gate"):
+            keg.issue_task_execution_grant(conn, grant)
+        assert list(conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("gate", [True, None])
+def test_exact_grant_dispatch_refuses_non_false_d_without_writes(grant_board, monkeypatch, gate):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", gate)
+        before = list(conn.iterdump())
+        spawned = []
+        with pytest.raises(keg.TaskExecutionGrantError, match="D gate"):
+            keg.dispatch_granted_target(
+                conn, grant_board["task_id"], execution_grant=ref,
+                spawn_fn=lambda *args: spawned.append(args), ttl_seconds=None, board=None,
+                failure_limit=3, stale_timeout_seconds=0, reconcile_orphans=True,
+                max_spawn=None, max_in_progress=None, max_in_progress_per_profile=None,
+            )
+        assert not spawned
+        assert list(conn.iterdump()) == before
+
+
+def test_dispatch_entry_rejects_unknown_d_for_grant(grant_board, monkeypatch):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", None)
+        before = list(conn.iterdump())
+        with pytest.raises(keg.TaskExecutionGrantError, match="D gate"):
+            kbd.dispatch_once(conn, target_task_id=grant_board["task_id"], execution_grant=ref,
+                              spawn_fn=lambda *_args, **_kwargs: pytest.fail("unexpected spawn"))
+        assert list(conn.iterdump()) == before
+
+
+def test_retired_prior_run_allows_a_new_task_grant(grant_board):
+    with kbc.connect_closing() as conn:
+        _grant, ref = _issue(conn, grant_board)
+        old_task, receipt = keg.consume_task_execution_grant(conn, ref, task_id=grant_board["task_id"])
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_runs SET status='completed', outcome='completed', ended_at=1 WHERE id=?",
+                         (receipt["run_id"],))
+            conn.execute("UPDATE tasks SET status='done', current_run_id=NULL, claim_lock=NULL, "
+                         "claim_expires=NULL, worker_pid=NULL, worker_started_at=NULL WHERE id=?", (old_task.id,))
+            assert keg.mark_terminal(conn, receipt, outcome="completed")
+            kb._append_event(conn, old_task.id, "terminal_worker_reaped", {
+                "pid": 424242, "worker_started_at": "fixture-fingerprint", "already_gone": True,
+            }, run_id=receipt["run_id"])
+        admission = dict(grant_board["admission"])
+        admission["branch_name"] = "codex/grant-next-fixture"
+        admission["workspace_path"] = str(grant_board["tmp"] / "worktrees" / "grant-next")
+        body = json.dumps({"root_id": "t_fixture_root", "work_key": "fixture-next/v1",
+                           "task_spec_digest": "b" * 64})
+        task_id = kb.create_task(conn, title="next fixture", body=body, initial_status="blocked",
+                                 workspace_kind="worktree", workspace_path=admission["workspace_path"],
+                                 branch_name=admission["branch_name"], workspace_admission=admission,
+                                 project_id="", completion_contract="local-only")
+        new = _next_grant(conn, {"task_id": task_id})
+        old_rows = [tuple(row) for row in conn.execute("SELECT id, payload FROM task_events WHERE kind IN (?, ?, ?)",
+                                                       (keg.ISSUED_EVENT, keg.CONSUMED_EVENT, keg.TERMINAL_EVENT))]
+        assert keg.issue_task_execution_grant(conn, new) == keg.grant_reference(new)
+        assert [tuple(row) for row in conn.execute("SELECT id, payload FROM task_events WHERE id <= ? "
+                                                   "AND kind IN (?, ?, ?)",
+                                                   (old_rows[-1][0], keg.ISSUED_EVENT, keg.CONSUMED_EVENT,
+                                                    keg.TERMINAL_EVENT))] == old_rows

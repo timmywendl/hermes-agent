@@ -9,8 +9,8 @@ same immutable receipt.
 There is deliberately no CLI or HTTP issuance surface here.  Source-only
 qualification uses disposable Boards and synthetic Grants.  A real Grant
 still requires a separate Human authorization and a trusted caller.
-Issuance is intentionally one-per-Board-history: every authorized campaign
-must use its own disposable Board instead of recycling a spent trust root.
+Sequential issuance preserves the Board ledger and requires every earlier
+Grant to be terminal with positively established Run retirement.
 """
 
 from __future__ import annotations
@@ -150,6 +150,8 @@ def dispatch_granted_target(
     from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli import kanban_db_dispatch_spawn as kbds
 
+    if getattr(kbd, "BOARD_EXECUTION_ENABLED", None) is not False:
+        raise TaskExecutionGrantError("Grant dispatch requires the global D gate to remain closed")
     result = kbd.DispatchResult()
     grant, stored_ref = _issued_record(conn, execution_grant)
     if stored_ref != _validate_reference(execution_grant) or task_id != grant["task"]["id"]:
@@ -524,6 +526,125 @@ def _consumption_rows(
     return receipts
 
 
+def _validate_prior_grant_run(conn, grant, receipt):
+    """Require durable identity, a closed Run and positive retirement evidence."""
+    _validate_durable_run_receipt(conn, receipt)
+    run = conn.execute(
+        "SELECT status, outcome, ended_at, worker_pid, worker_started_at FROM task_runs WHERE id = ?",
+        (receipt["run_id"],),
+    ).fetchone()
+    terminal_states = {"completed", "review_requested", "changes_requested", "blocked", "scheduled",
+                       "crashed", "gave_up", "rate_limited", "reclaimed", "stale", "timed_out",
+                       "spawn_failed", "workspace_failed"}
+    terminal_statuses = terminal_states | {"done", "review", "ready", "todo"}
+    if (run is None or run["status"] not in terminal_statuses or run["outcome"] not in terminal_states
+            or run["ended_at"] is None or run["worker_pid"] is not None
+            or run["worker_started_at"] is not None):
+        raise TaskExecutionGrantError("Prior Grant Run is not demonstrably retired")
+    proofs = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? "
+        "AND kind = 'terminal_worker_reaped' ORDER BY id",
+        (grant["task"]["id"], receipt["run_id"]),
+    ).fetchall()
+    if len(proofs) != 1:
+        raise TaskExecutionGrantError("Prior Grant Worker retirement is unknown")
+    proof = _json_object(proofs[0]["payload"], label="Grant Worker retirement")
+    if (type(proof.get("pid")) is not int or proof["pid"] < 1
+            or not proof.get("worker_started_at") or proof["worker_started_at"] == "unverified"
+            or not (proof.get("terminated") is True or proof.get("already_gone") is True)):
+        raise TaskExecutionGrantError("Prior Grant Worker retirement is unknown")
+
+
+def _validate_prior_grants(conn, new_ref):
+    """Audit the immutable Board ledger before allowing a subsequent issuance."""
+    events = conn.execute(
+        "SELECT id, task_id, run_id, kind, payload FROM task_events "
+        "WHERE kind IN (?, ?, ?) ORDER BY id", (ISSUED_EVENT, CONSUMED_EVENT, TERMINAL_EVENT),
+    ).fetchall()
+    grants = {}
+    for event in events:
+        if event["kind"] != ISSUED_EVENT:
+            continue
+        grant, ref = _parse_issued_payload(event["payload"])
+        if (grant["grant_id"] in grants or grant["grant_id"] == new_ref["grant_id"]
+                or event["task_id"] != grant["task"]["id"] or event["run_id"] is not None
+                or grant["board"] != _main_db_identity(conn)):
+            raise TaskExecutionGrantError("Prior Grant issuance identity conflicts")
+        grants[grant["grant_id"]] = {"grant": grant, "ref": ref, "id": event["id"],
+                                      "receipts": [], "terminals": []}
+    for event in events:
+        if event["kind"] == ISSUED_EVENT:
+            continue
+        payload = _json_object(event["payload"], label="Prior Grant ledger event")
+        grant_id = payload.get("grant_id")
+        prior = grants.get(grant_id) if isinstance(grant_id, str) else None
+        if (prior is None or payload.get("digest") != prior["ref"]["digest"]
+                or event["task_id"] != prior["grant"]["task"]["id"]
+                or event["id"] <= prior["id"]):
+            raise TaskExecutionGrantError("Prior Grant ledger identity conflicts")
+        if event["kind"] == CONSUMED_EVENT:
+            receipt = _validate_run_receipt_shape(payload)
+            if event["run_id"] != receipt["run_id"] or receipt["task_id"] != event["task_id"]:
+                raise TaskExecutionGrantError("Prior Grant consumption conflicts")
+            prior["receipts"].append((event["id"], receipt))
+        else:
+            prior["terminals"].append((event, payload))
+    task_runs = {}
+    history = list(grants.values())
+    for index, prior in enumerate(history):
+        _validate_prior_grant_terminal(conn, prior, task_runs)
+        if index + 1 < len(history) and prior["terminals"][0][0]["id"] >= history[index + 1]["id"]:
+            raise TaskExecutionGrantError("Prior Grants overlap in the Board ledger")
+    for task_id, run_ids in task_runs.items():
+        actual = {r[0] for r in conn.execute("SELECT id FROM task_runs WHERE task_id = ?", (task_id,))}
+        if actual != run_ids:
+            raise TaskExecutionGrantError("Prior Grant Task has unaccounted Run history")
+
+
+def _validate_prior_grant_terminal(conn, prior, task_runs):
+    grant, receipts, terminals = prior["grant"], prior["receipts"], prior["terminals"]
+    if len(terminals) != 1:
+        raise TaskExecutionGrantError("Prior Grant is active or terminal evidence is ambiguous")
+    event, terminal = terminals[0]
+    keys = {"grant_id", "digest", "phase_index", "run_id", "outcome", "detail"}
+    outcome = terminal.get("outcome")
+    if (set(terminal) != keys or not isinstance(outcome, str) or not outcome.strip()
+            or "unknown" in outcome.lower() or type(terminal.get("phase_index")) is not int
+            or event["run_id"] != terminal.get("run_id")
+            or (terminal.get("detail") is not None and not isinstance(terminal["detail"], str))):
+        raise TaskExecutionGrantError("Prior Grant terminal integrity is unknown")
+    if len(receipts) > grant["max_runs"]:
+        raise TaskExecutionGrantError("Prior Grant has excessive consumption")
+    task = conn.execute(
+        "SELECT status, current_run_id, claim_lock, claim_expires, worker_pid, worker_started_at "
+        "FROM tasks WHERE id = ?",
+        (grant["task"]["id"],),
+    ).fetchone()
+    if (task is None or task["status"] == "running" or task["current_run_id"] is not None
+            or task["claim_lock"] is not None or task["claim_expires"] is not None
+            or task["worker_pid"] is not None or task["worker_started_at"] is not None):
+        raise TaskExecutionGrantError("Prior Grant Task custody is not quiescent")
+    if conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? "
+        "AND kind IN ('owner_admitted', 'owner_admission_bound') LIMIT 1",
+        (grant["task"]["id"],),
+    ).fetchone():
+        # Reaping a submitter PID does not prove the Owner's managed Worker tree retired.
+        raise TaskExecutionGrantError("Prior Grant Owner custody retirement is unknown")
+    run_ids = task_runs.setdefault(grant["task"]["id"], set())
+    for index, (event_id, receipt) in enumerate(receipts):
+        if (event_id >= event["id"] or receipt["phase_index"] != index
+                or receipt["phase_name"] != grant["phases"][index]["name"]
+                or receipt["run_id"] in run_ids):
+            raise TaskExecutionGrantError("Prior Grant consumption order conflicts")
+        _validate_prior_grant_run(conn, grant, receipt)
+        run_ids.add(receipt["run_id"])
+    expected_phase = len(receipts) - 1
+    expected_run = receipts[-1][1]["run_id"] if receipts else None
+    if terminal["phase_index"] != expected_phase or terminal["run_id"] != expected_run:
+        raise TaskExecutionGrantError("Prior Grant terminal does not bind its final Run")
+
+
 def issue_task_execution_grant(
     conn: sqlite3.Connection, grant: dict[str, Any], *, now: Optional[int] = None,
 ) -> dict[str, str]:
@@ -532,10 +653,10 @@ def issue_task_execution_grant(
     now = int(time.time()) if now is None else int(now)
     ref = grant_reference(grant)
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_dispatch import BOARD_EXECUTION_ENABLED
+    from hermes_cli import kanban_db_dispatch as kbd
 
     with kb.write_txn(conn):
-        if BOARD_EXECUTION_ENABLED:
+        if getattr(kbd, "BOARD_EXECUTION_ENABLED", None) is not False:
             raise TaskExecutionGrantError("Grant issuance requires the global D gate to remain closed")
         if grant["board"] != _main_db_identity(conn):
             raise TaskExecutionGrantError("Grant Board identity changed before issuance")
@@ -544,12 +665,7 @@ def issue_task_execution_grant(
             raise TaskExecutionGrantError("Grant Task identity changed before issuance")
         if not (grant["issued_at"] <= now < grant["expires_at"]):
             raise TaskExecutionGrantError("Grant is not live at issuance")
-        prior = conn.execute(
-            "SELECT 1 FROM task_events WHERE kind = ? LIMIT 1",
-            (ISSUED_EVENT,),
-        ).fetchone()
-        if prior is not None:
-            raise TaskExecutionGrantError("Board already contains a TaskExecutionGrant")
+        _validate_prior_grants(conn, ref)
         task = conn.execute(
             "SELECT status, assignee, claim_lock, current_run_id, worker_pid "
             "FROM tasks WHERE id = ?",

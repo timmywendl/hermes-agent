@@ -293,3 +293,19 @@ def test_run_slash_reclaim_running_task(kanban_home):
 # ---------------------------------------------------------------------------
 
 
+
+
+def test_paused_board_cli_explains_rejected_assignment_and_unblock(kanban_home, monkeypatch):
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", False)
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="inert", initial_status="blocked")
+        ready_id = kb.create_task(conn, title="ready", assignee="developer")
+        before = list(conn.iterdump())
+    for command in (f"assign {task_id} developer", f"unblock {task_id}",
+                    f"reassign {task_id} developer --reclaim", f"claim {ready_id}"):
+        output = kc.run_slash(command)
+        assert "paused" in output.lower(), output
+    with kbc.connect_closing() as conn:
+        assert list(conn.iterdump()) == before

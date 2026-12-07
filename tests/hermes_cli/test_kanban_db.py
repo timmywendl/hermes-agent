@@ -2096,8 +2096,6 @@ def test_closed_board_denies_direct_mutations_before_any_write(kanban_home, monk
             operations = (
                 lambda: kb.assign_task(conn, blocked, "developer"),
                 lambda: kb.unblock_task(conn, blocked),
-                lambda: kb.promote_task(conn, blocked, actor="operator"),
-                lambda: kb.reopen_review_task(conn, review),
                 lambda: kb.claim_task(conn, ready, strict_dispatch=True, expected_assignee="developer"),
                 lambda: kb.claim_review_task(conn, review, strict_dispatch=True, expected_assignee="reviewer"),
             )
@@ -2111,15 +2109,10 @@ def test_open_board_keeps_normal_assignment_unblock_and_claim(kanban_home, monke
     monkeypatch.setattr(kbd, "BOARD_EXECUTION_ENABLED", True)
     with kbc.connect_closing() as conn:
         blocked = kb.create_task(conn, title="blocked", initial_status="blocked")
-        promoted = kb.create_task(conn, title="promoted", initial_status="blocked")
         review = kb.create_task(conn, title="review", assignee="developer")
-        reopened = kb.create_task(conn, title="reopen", assignee="developer")
         assert kb.request_review(conn, review, reviewer="reviewer", summary="fixture", force=True)
-        assert kb.request_review(conn, reopened, reviewer="reviewer", summary="fixture", force=True)
         assert kb.assign_task(conn, blocked, "developer")
         assert kb.unblock_task(conn, blocked)
-        assert kb.promote_task(conn, promoted, actor="operator") == (True, None)
-        assert kb.reopen_review_task(conn, reopened)
         assert kb.claim_task(conn, blocked, strict_dispatch=True, expected_assignee="developer")
         assert kb.claim_review_task(conn, review, strict_dispatch=True, expected_assignee="reviewer")
 

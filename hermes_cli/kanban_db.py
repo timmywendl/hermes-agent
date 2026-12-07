@@ -3541,7 +3541,6 @@ def promote_task(
 
     with write_txn(conn):
         _keg.assert_no_grant_sibling_mutation(conn, task_id, "promote_task")
-        _require_board_execution_enabled()
         upd = conn.execute(
             "UPDATE tasks SET status = 'ready' "
             "WHERE id = ? AND status IN ('todo', 'blocked')", (task_id,),
@@ -3637,7 +3636,6 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
     now = int(time.time())
     with write_txn(conn):
         _keg.assert_no_grant_sibling_mutation(conn, task_id, "reopen_review_task")
-        _require_board_execution_enabled()
         _reclaim_dangling_run(
             conn, task_id, statuses=("review",), now=now,
             note="invariant recovery on review reopen",

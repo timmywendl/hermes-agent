@@ -202,7 +202,18 @@ async def _read_owner_finish(conn, task_id, run_id, *, profile_home):
             host = urlsplit(endpoint.api_origin).hostname
             if not host or not ipaddress.ip_address(host).is_loopback:
                 return result
-            async with connect_gateway(endpoint=endpoint) as client:
+            if 'no-cron-v1' in endpoint.capabilities:
+                if len(identity) != 6:
+                    return result
+                from hermes_cli.kanban_gateway_client import connect_kanban_recovery
+                board_path = await asyncio.to_thread(Path(db_row[2]).resolve, strict=True)
+                claim = {'board': identity[0], 'task_id': task_id, 'run_id': run_id,
+                         'db': str(board_path), 'execution_grant': receipt,
+                         'session_id': bound[0]['session_id'], 'admission_id': bound[0]['admission_id']}
+                connection = connect_kanban_recovery(home, endpoint, claim)
+            else:
+                connection = connect_gateway(endpoint=endpoint)
+            async with connection as client:
                 response = await client.rpc('prompt.receipt', session_id=bound[0]['session_id'],
                                             admission_id=bound[0]['admission_id'], include_worker_finish=True)
             if (type(response.get('authority_epoch')) is not int

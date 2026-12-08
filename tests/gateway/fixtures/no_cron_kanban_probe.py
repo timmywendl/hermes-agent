@@ -61,6 +61,9 @@ def git(path, *args):
 def main():
     home = Path(os.environ['HERMES_HOME']).resolve(); home.mkdir(parents=True, exist_ok=True)
     os.environ['HERMES_KANBAN_HOME'] = str(home)
+    # Git must not lazy-fetch from the checkout's promisor remote during this offline fixture.
+    os.environ['GIT_ALLOW_PROTOCOL'] = 'file'
+    os.environ['GIT_NO_LAZY_FETCH'] = '1'
     peer = ThreadingHTTPServer(('127.0.0.1', 0), Model)
     peer.started, peer.release = threading.Event(), threading.Event()
     peer.observed = []
@@ -178,6 +181,39 @@ def main():
             print('ADMISSION', json.dumps({'id': bound['admission_id'], 'status': admission_row[0],
                                             'outcome': admission_row[1]}), flush=True)
             assert admission_row[0] == 'terminal', admission_row
+            from hermes_cli.kanban_owner_recovery import read_owner_finish
+            recovery = asyncio.run(read_owner_finish(conn, task, run_id, profile_home=home))
+            print('RECOVERY', json.dumps(recovery), flush=True)
+            assert recovery['receipt'] == 'RECORDED' and recovery['ack'] == 'RECORDED', recovery
+            from hermes_cli.gateway_client import GatewayRPCError
+            from hermes_cli.kanban_gateway_client import connect_kanban_recovery
+            claim = {'board': 'default', 'task_id': task, 'run_id': run_id,
+                     'db': str(kb.kanban_db_path().resolve()),
+                     'execution_grant': grants.run_receipt_for_task(conn, task, run_id),
+                     'session_id': bound['session_id'], 'admission_id': bound['admission_id']}
+            async def check_scoped_rpc():
+                async with connect_kanban_recovery(home, result.endpoint, claim) as client:
+                    for method, args in [('session.list', {}), ('prompt.submit', {}), ('kanban.run', {}),
+                                         ('prompt.receipt', {'session_id': 'wrong', 'admission_id': bound['admission_id'],
+                                                             'include_worker_finish': True})]:
+                        try:
+                            await client.rpc(method, **args)
+                        except GatewayRPCError as exc:
+                            assert str(exc) == 'permission_denied'
+                        else:
+                            raise AssertionError(('unauthorized RPC accepted', method))
+                    args = {'session_id': bound['session_id'], 'admission_id': bound['admission_id'],
+                            'include_worker_finish': True}
+                    response = await client.rpc('prompt.receipt', **args)
+                    assert response['worker_finish']['receipt'] == response['worker_finish']['ack'] == 'RECORDED'
+                    try:
+                        await client.rpc('prompt.receipt', **args)
+                    except GatewayRPCError as exc:
+                        assert str(exc) == 'permission_denied'
+                    else:
+                        raise AssertionError('recovery connection accepted a second receipt')
+            asyncio.run(check_scoped_rpc())
+            print('RECOVERY_RPC_SCOPE PASS', flush=True)
             snapshot = list(conn.iterdump())
             try:
                 grants.issue_task_execution_grant(conn, grant)

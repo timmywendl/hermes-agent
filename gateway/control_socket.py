@@ -356,6 +356,15 @@ class GatewayControlServer:
                 raise PermissionError("Kanban ticket requires a No-Cron owner")
             from gateway.kanban_attach_identity import validate_submitter
             validate_submitter(claim, peer_pid=peer_pid, profile_home=params["profile_id"])
+        elif params["purpose"] == "kanban-recovery":
+            if (not self.no_cron_required or params.get("scope", "profile") != "profile"
+                    or "session-authority-v1" not in descriptor.get("capabilities", [])
+                    or type(params.get("authority_epoch")) is not int):
+                raise PermissionError("Kanban recovery requires a No-Cron owner")
+            from gateway.kanban_attach_identity import validate_recovery
+            validate_recovery(claim, profile_home=params["profile_id"], subject=peer_subject,
+                              instance_id=self.ticket_store.instance_id,
+                              authority_epoch=descriptor["authority_epoch"])
         elif claim is not None:
             raise PermissionError("unexpected Kanban claim")
         ticket = self.ticket_store.mint(profile_id=params["profile_id"], subject=peer_subject,

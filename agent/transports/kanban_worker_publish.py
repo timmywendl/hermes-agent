@@ -38,6 +38,12 @@ def _profile_credentials(assignee: str, workspace: Path) -> tuple[dict[str, str]
     profile = Path(profile_home).resolve(strict=True)
     if profile.is_relative_to(workspace):
         raise ValueError("publication Profile credential file is not isolated")
+    git, gh = locate_command("git").command, locate_command("gh").command
+    if not git or not gh:
+        raise ValueError("Git or GitHub CLI is unavailable")
+    for executable in (git[0], gh[0]):
+        if not Path(executable).is_absolute() or Path(executable).resolve().is_relative_to(workspace):
+            raise ValueError("publication executable is not trusted")
     token = load_env_file(profile / ".env").get("GH_TOKEN")
     selected = _gh_env(profile_home) or {}
     if selected.get("GH_TOKEN"):
@@ -47,18 +53,14 @@ def _profile_credentials(assignee: str, workspace: Path) -> tuple[dict[str, str]
     else:
         if token:
             raise ValueError("Profile-scoped GH_TOKEN is not selected")
-        credentials = _protected_gh_config(selected, workspace)
-    git, gh = locate_command("git").command, locate_command("gh").command
-    if not git or not gh:
-        raise ValueError("Git or GitHub CLI is unavailable")
-    for executable in (git[0], gh[0]):
-        if not Path(executable).is_absolute() or Path(executable).resolve().is_relative_to(workspace):
-            raise ValueError("publication executable is not trusted")
+        credentials, keychain = _protected_gh_config(selected, workspace)
+        if keychain:
+            credentials = _keychain_credentials(credentials, git[0], gh[0])
     return credentials, git[0], gh[0], str(profile)
 
 
-def _protected_gh_config(selected: dict[str, str], workspace: Path) -> dict[str, str]:
-    """Only use a file-backed gh login in a pinned, inaccessible config directory."""
+def _protected_gh_config(selected: dict[str, str], workspace: Path) -> tuple[dict[str, str], bool]:
+    """Use the selected gh login only from a pinned, inaccessible config directory."""
     import hermes_yaml as yaml
     from agent.transports.codex_app_server import WORKER_POLICY_ENV
 
@@ -81,11 +83,24 @@ def _protected_gh_config(selected: dict[str, str], workspace: Path) -> dict[str,
         user = host.get("user")
         users = host.get("users") or {}
         token = host.get("oauth_token") or (users.get(user) or {}).get("oauth_token")
-        if not isinstance(token, str) or not token:
-            raise ValueError("file-backed GitHub token is unavailable")
+        if not token and (not isinstance(user, str) or not user):
+            raise ValueError("GitHub login has no selected account")
+        if token is not None and (not isinstance(token, str) or not token):
+            raise ValueError("file-backed GitHub token is malformed")
     except (OSError, TypeError, KeyError, AttributeError, yaml.YAMLError):
         raise ValueError("file-backed GitHub login is unavailable or malformed") from None
-    return {"GH_CONFIG_DIR": str(config)}
+    return {"GH_CONFIG_DIR": str(config)}, not bool(token)
+
+
+def _keychain_credentials(config: dict[str, str], git: str, gh: str) -> dict[str, str]:
+    """Resolve the selected gh login in the trusted process; never pass it to the Worker shell."""
+    env = _child_env(config, git, gh, str(Path.home()))
+    result = subprocess.run([gh, "auth", "token", "--hostname", "github.com"], env=env,
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=True)
+    token = result.stdout.strip()
+    if not token or any(c in token for c in "\r\n\x00"):
+        raise ValueError("selected GitHub login did not provide a usable token")
+    return {"GH_TOKEN": token}
 
 
 def _child_env(credentials: dict[str, str], git: str, gh: str, home: str) -> dict[str, str]:

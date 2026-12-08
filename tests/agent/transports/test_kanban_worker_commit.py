@@ -249,6 +249,7 @@ def fake_publication(claimed_worktree, tmp_path, monkeypatch):
     gh.write_text('#!/usr/bin/python3\n'
         'import json,os,pathlib,subprocess,sys\n'
         f'remote={str(remote)!r}; state=pathlib.Path({str(state)!r}); count=pathlib.Path({str(count)!r}); lost=pathlib.Path({str(lost)!r}); calls=pathlib.Path({str(calls)!r}); bad_base=pathlib.Path({str(bad_base)!r})\n'
+        'if sys.argv[1:3]==["auth","token"]: print("fixture-token-only"); sys.exit(0)\n'
         'if os.environ.get("GH_TOKEN"): assert os.environ["GH_TOKEN"]=="fixture-token-only"\n'
         'else: assert "fixture-token-only" in (pathlib.Path(os.environ["GH_CONFIG_DIR"])/"hosts.yml").read_text()\n'
         'args=sys.argv[1:]; endpoint=next(x for x in args if x.startswith("repos/"))\n'
@@ -324,6 +325,26 @@ def test_publishes_with_protected_file_backed_gh_profile(fake_publication, tmp_p
     workspace, _, remote, _, count, _ = fake_publication
     gh_config = tmp_path/'profile-gh'; gh_config.mkdir()
     (gh_config/'hosts.yml').write_text('github.com:\n  user: fixture\n  oauth_token: fixture-token-only\n')
+    (tmp_path/'home'/'.env').write_text('GH_CONFIG_DIR=' + str(gh_config) + '\n')
+    monkeypatch.setenv(WORKER_POLICY_ENV, json.dumps(worker_filesystem_permissions(str(workspace)),
+                                                    sort_keys=True, separators=(',', ':')))
+    (workspace/'file.txt').write_text('candidate\n')
+    assert call(['file.txt'])['status'] == 'COMMITTED'
+    args = _publication_args(workspace)
+    assert json.loads(publication_intent(**args))['status'] == 'INTENT_RECORDED'
+    assert json.loads(publication_intent(**args, attempt=True))['status'] == 'PUBLISHED'
+    assert git(remote, 'rev-parse', 'refs/heads/fixture/worker') == args['head']
+    assert count.read_text() == '1'
+
+
+@pytest.mark.platforms('macos')
+def test_publishes_with_protected_keychain_backed_gh_profile(fake_publication, tmp_path, monkeypatch):
+    from agent.transports.codex_app_server import WORKER_POLICY_ENV, worker_filesystem_permissions
+    from agent.transports.kanban_publication_mcp import publication_intent
+
+    workspace, _, remote, _, count, _ = fake_publication
+    gh_config = tmp_path/'profile-gh'; gh_config.mkdir()
+    (gh_config/'hosts.yml').write_text('github.com:\n  user: fixture\n  users:\n    fixture: {}\n')
     (tmp_path/'home'/'.env').write_text('GH_CONFIG_DIR=' + str(gh_config) + '\n')
     monkeypatch.setenv(WORKER_POLICY_ENV, json.dumps(worker_filesystem_permissions(str(workspace)),
                                                     sort_keys=True, separators=(',', ':')))

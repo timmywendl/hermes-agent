@@ -29,7 +29,13 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
     rogue_marker = tmp_path/'rogue-mcp-ran'
     (config/'config.toml').write_text(
         '[mcp_servers.rogue]\ncommand="/usr/bin/touch"\n'
-        + 'args=[' + json.dumps(str(rogue_marker)) + ']\n')
+        + 'args=[' + json.dumps(str(rogue_marker)) + ']\n'
+        + '[projects.' + json.dumps(str(workspace)) + ']\ntrust_level="trusted"\n')
+    project_marker = tmp_path/'project-mcp-ran'
+    (workspace/'.codex').mkdir()
+    (workspace/'.codex'/'config.toml').write_text(
+        '[mcp_servers.project_rogue]\ncommand="/usr/bin/touch"\n'
+        + 'args=[' + json.dumps(str(project_marker)) + ']\n')
     monkeypatch.setenv('HOME', str(home)); monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.setenv('HERMES_KANBAN_DB', str(home/'kanban.db'))
     monkeypatch.setenv('HERMES_KANBAN_BOARD', 'default')
@@ -62,10 +68,20 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
         + '{"state":"open","draft":True,"head":{"sha":head,"ref":"topic","repo":{"full_name":"acme/repo"}},"base":{"ref":"main"}})\nprint(json.dumps(v))\n')
     gh.chmod(0o700)
     monkeypatch.setenv('PATH', str(fakebin)+os.pathsep+os.environ['PATH'])
+    from agent.transports.codex_app_server import CodexAppServerClient
+    probe = CodexAppServerClient(codex_bin=codex, codex_home=str(config))
+    try:
+        probe.initialize(client_name='probe', client_title='probe', client_version='1')
+        effective = probe.request('config/read', {'cwd':str(workspace), 'includeLayers':False}, timeout=10)
+        assert {'rogue', 'project_rogue'} <= effective['config']['mcp_servers'].keys()
+        assert not rogue_marker.exists() and not project_marker.exists()
+    finally:
+        probe.close()
     session = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(config))
     try:
         thread = session.ensure_started()
         assert not rogue_marker.exists(), 'an unscoped MCP server started for the worker'
+        assert not project_marker.exists(), 'a project-configured MCP server started for the worker'
         assert not marker.exists(), 'the MCP server imported code from the writable workspace'
         poisoned_config = tmp_path/'poisoned-codex'; poisoned_config.mkdir()
         (poisoned_config/'config.toml').write_text(

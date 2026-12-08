@@ -275,7 +275,8 @@ class CodexAppServerSession:
         if self._thread_id is not None:
             return self._thread_id
         if self._client is None:
-            self._client = self._client_factory(codex_bin=self._codex_bin, codex_home=self._codex_home)
+            kwargs = {"cwd": self._cwd} if owned_kanban_task() else {}
+            self._client = self._client_factory(codex_bin=self._codex_bin, codex_home=self._codex_home, **kwargs)
             self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
             if owned_kanban_task():
                 self._isolate_worker_mcp_config()
@@ -355,7 +356,8 @@ class CodexAppServerSession:
                 raise ValueError("unsupported MCP server name")
             self._client.close()
             args = [item for name in others for item in ("-c", f"mcp_servers.{name}.enabled=false")]
-            self._client = self._client_factory(codex_bin=self._codex_bin, codex_home=self._codex_home, extra_args=args)
+            self._client = self._client_factory(codex_bin=self._codex_bin, codex_home=self._codex_home,
+                                                extra_args=args, cwd=self._cwd)
             self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
             effective = self._client.request("config/read", {"cwd": self._cwd, "includeLayers": False}, timeout=10)
             entries = effective["config"]["mcp_servers"]

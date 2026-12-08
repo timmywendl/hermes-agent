@@ -153,7 +153,14 @@ def test_real_stdio_inventory_keeps_worker_lifecycle_scoped(tmp_path, monkeypatc
             args=['-m', 'agent.transports.hermes_tools_mcp_server'], env=worker_env, cwd=str(root))
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
-            return {tool.name: tool for tool in (await session.list_tools()).tools}
+            found = {tool.name: tool for tool in (await session.list_tools()).tools}
+            if 'kanban_publication_intent' in found:
+                import json
+                result = await session.call_tool('kanban_publication_intent', {
+                    'repo':'acme/repo', 'base':'main', 'branch':'topic', 'head':'0'*40})
+                assert not result.is_error
+                assert 'error' in json.loads(result.content[0].text)
+            return found
 
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_dispatch as dispatch
     monkeypatch.setattr(dispatch, 'BOARD_EXECUTION_ENABLED', True)
@@ -168,6 +175,7 @@ def test_real_stdio_inventory_keeps_worker_lifecycle_scoped(tmp_path, monkeypatc
                    'HERMES_KANBAN_DB': str(board)}
     tools = asyncio.run(inventory(owned))
     assert {'kanban_block', 'kanban_complete', 'kanban_comment', 'kanban_heartbeat'} <= tools.keys()
+    assert 'kanban_publication_intent' in tools
     assert all(name.startswith('kanban_') for name in tools)
     assert 'reason' in tools['kanban_block'].input_schema['properties']
     assert not {'kanban_list', 'kanban_unblock'} & tools.keys()

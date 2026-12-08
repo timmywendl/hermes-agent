@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+import subprocess
 from pathlib import Path
 
 
@@ -53,6 +55,6 @@ def publication_intent(repo: str, base: str, branch: str, head: str, attempt: bo
                     return json.dumps({"error": "publication UNKNOWN; stop and ask an operator to reconcile"})
                 if not record_publication_intent(conn, task_id, **values, attempt=True):
                     return json.dumps({"error": "reservation refused or spent; do not create another PR"})
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         return json.dumps({"error": f"publication UNKNOWN; stop and reconcile: {exc}"})
     return json.dumps({"status": "ATTEMPT_RESERVED" if attempt else "INTENT_RECORDED", "task_id": task_id})

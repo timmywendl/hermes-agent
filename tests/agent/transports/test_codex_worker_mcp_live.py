@@ -21,7 +21,8 @@ def _git(path: Path, *args: str) -> str:
 @pytest.mark.platforms('posix')
 def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
     codex = shutil.which('codex')
-    assert codex, 'real Codex app-server is required for this integration test'
+    if not codex:
+        pytest.skip('real Codex app-server is unavailable')
     home, workspace, config = tmp_path/'home', tmp_path/'workspace', tmp_path/'codex'
     home.mkdir(); workspace.mkdir(); config.mkdir()
     monkeypatch.setenv('HOME', str(home)); monkeypatch.setenv('HERMES_HOME', str(home))
@@ -92,6 +93,8 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
         assert 'error' not in call('kanban_heartbeat', {'note':'alive'})
         assert 'error' not in call('kanban_comment', {'task_id':task_id, 'body':'test note'})
         args={'repo':'acme/repo','base':'main','branch':'topic','head':head}
+        assert 'error' in call('kanban_publication_intent', {**args, 'repo':'other/repo'})
+        assert 'error' in call('kanban_publication_intent', {**args, 'base':'other'})
         assert call('kanban_publication_intent', args)['status']=='INTENT_RECORDED'
         assert call('kanban_publication_intent', {**args,'attempt':True})['status']=='ATTEMPT_RESERVED'
         assert 'error' in call('kanban_publication_intent', {**args,'attempt':True})

@@ -213,7 +213,10 @@ def _build_server() -> Any:
     if owned:
         from agent.transports.kanban_publication_mcp import publication_intent
 
-        mcp.add_tool(publication_intent, name="kanban_publication_intent")
+        try:
+            mcp.add_tool(publication_intent, name="kanban_publication_intent")
+        except (AttributeError, TypeError):
+            mcp.tool(name="kanban_publication_intent")(publication_intent)
         exposed.add("kanban_publication_intent")
         missing = WORKER_REQUIRED_TOOLS - exposed
         if missing:

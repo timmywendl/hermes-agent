@@ -147,7 +147,7 @@ class GatewayClient:
             self.pending.pop(rid, None)
 
 
-def _session_ticket(home: Path, endpoint, *, purpose="interactive", scope=None) -> str:
+def _session_ticket(home: Path, endpoint, *, purpose="interactive", scope=None, kanban_claim=None) -> str:
     from hermes_cli.gateway_runtime import control_home_for
     from hermes_cli.gateway_runtime_discovery import connect_private, _identify_response
     # A served secondary's ticket is minted by the multiplexer's socket, bound to the secondary.
@@ -157,6 +157,7 @@ def _session_ticket(home: Path, endpoint, *, purpose="interactive", scope=None) 
     request = json.dumps({"protocol": 1, "id": 1, "verb": "session-ticket", "params": {
         "profile_id": endpoint.profile_id, "instance_id": endpoint.instance_id, "purpose": purpose,
         **({"scope": scope} if scope else {}),
+        **({"kanban_claim": kanban_claim} if kanban_claim is not None else {}),
         **binding,
     }}).encode() + b"\n"
     if os.name == "nt":

@@ -279,7 +279,7 @@ class GatewayControlServer:
                 self._fallback_root.rmdir()
             self._fallback_root = None
 
-    def handle_request_line(self, raw: bytes, peer_subject: Optional[str] = None) -> bytes:
+    def handle_request_line(self, raw: bytes, peer_subject: Optional[str] = None, peer_pid: Optional[int] = None) -> bytes:
         """One JSON request line -> one JSON response line. Never raises (shared by POSIX + pipe)."""
         request_id: Any = None
         try:
@@ -297,7 +297,7 @@ class GatewayControlServer:
                             "result": self.private_handlers[verb](request["params"], peer_subject)}
             elif verb == "session-ticket":
                 response = {"ok": True, "protocol": CONTROL_PROTOCOL_VERSION,
-                            "result": self._session_ticket(request, peer_subject)}
+                            "result": self._session_ticket(request, peer_subject, peer_pid)}
             elif handler is None:
                 response: dict[str, Any] = {"ok": False, "error": f"unknown verb: {verb!r}",
                                             "protocol": CONTROL_PROTOCOL_VERSION, "supported_verbs": sorted(self._handlers)}
@@ -325,7 +325,7 @@ class GatewayControlServer:
             encoded = json.dumps(too_large).encode("utf-8")
         return encoded + b"\n"
 
-    def _session_ticket(self, request: dict, peer_subject: Optional[str]) -> dict:
+    def _session_ticket(self, request: dict, peer_subject: Optional[str], peer_pid: Optional[int] = None) -> dict:
         if not peer_subject or self.ticket_store is None:
             raise PermissionError("authenticated runtime bootstrap unavailable")
         if set(request) - {"protocol", "verb", "id", "params"} or request.get("protocol") != 1:
@@ -333,7 +333,7 @@ class GatewayControlServer:
         params = request.get("params")
         if (not isinstance(params, dict) or not {"profile_id", "instance_id", "purpose"} <= set(params)
                 or set(params) - {"profile_id", "instance_id", "purpose", "scope",
-                                  "launch_id", "authority_epoch", "code_sha"}):
+                                  "launch_id", "authority_epoch", "code_sha", "kanban_claim"}):
             raise PermissionError("invalid bootstrap parameters")
         descriptor = self.runtime_descriptor or {}
         binding_keys = {"launch_id", "authority_epoch", "code_sha"}
@@ -348,8 +348,19 @@ class GatewayControlServer:
             raise PermissionError("unexpected no-cron runtime identity")
         if params["instance_id"] != self.ticket_store.instance_id:
             raise PermissionError("stale runtime instance")
+        claim = params.get("kanban_claim")
+        if params["purpose"] == "kanban-worker":
+            if (not self.no_cron_required or params.get("scope", "profile") != "profile"
+                    or "session-authority-v1" not in descriptor.get("capabilities", [])
+                    or type(params.get("authority_epoch")) is not int):
+                raise PermissionError("Kanban ticket requires a No-Cron owner")
+            from gateway.kanban_attach_identity import validate_submitter
+            validate_submitter(claim, peer_pid=peer_pid, profile_home=params["profile_id"])
+        elif claim is not None:
+            raise PermissionError("unexpected Kanban claim")
         ticket = self.ticket_store.mint(profile_id=params["profile_id"], subject=peer_subject,
-                                       purpose=params["purpose"], scope=params.get("scope", "profile"))
+                                       purpose=params["purpose"], scope=params.get("scope", "profile"),
+                                       kanban_claim=claim)
         return {"ticket": ticket, "expires_in_seconds": 30,
                 "instance_id": self.ticket_store.instance_id,
                 "profile_id": params["profile_id"], "runtime_protocol": 1, **binding}
@@ -377,8 +388,13 @@ class GatewayControlServer:
                 return
             # Handlers read disk; keep that off the loop that drives every platform
             # adapter so a fast-polling consumer can't stall heartbeats.
+            try:
+                from gateway.kanban_attach_identity import socket_peer_pid
+                peer_pid = socket_peer_pid(writer.get_extra_info("socket"))
+            except (OSError, PermissionError, AttributeError):
+                peer_pid = None
             response = await asyncio.get_running_loop().run_in_executor(
-                None, self.handle_request_line, raw.rstrip(b"\n"), self._posix_peer_subject(writer))
+                None, self.handle_request_line, raw.rstrip(b"\n"), self._posix_peer_subject(writer), peer_pid)
             writer.write(response)
             await asyncio.wait_for(writer.drain(), timeout=_DEFAULT_CLIENT_TIMEOUT)
         except (TimeoutError, ConnectionError, OSError):

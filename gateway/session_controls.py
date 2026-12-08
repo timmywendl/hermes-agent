@@ -210,7 +210,8 @@ class AuthorityConnection:
             # A viewer answering one of the owner's server→client requests (the sudo prompt): a
             # response gets no reply (JSON-RPC), and only a viewer entitled to respond on that
             # session settles it.
-            self._resolve_response(request)
+            if 'kanban_claim' not in self._identity:
+                self._resolve_response(request)
             return None
         rid = request.get('id')
         method = request.get('method')
@@ -219,6 +220,15 @@ class AuthorityConnection:
             # Every handler indexes params as a mapping; refuse the frame before ``.get``.
             return {'jsonrpc': '2.0', 'id': rid, 'error': {
                 'code': 4001, 'message': 'invalid_params', 'data': {'reason': 'invalid_params'}}}
+        claim = self._identity.get('kanban_claim')
+        if claim is not None:
+            expected_receipt = getattr(self, '_kanban_ticket_receipt', None)
+            permitted = ((method == 'kanban.run' and params == claim and expected_receipt is None)
+                         or (method == 'prompt.receipt' and expected_receipt is not None
+                             and params == expected_receipt))
+            if not permitted:
+                return {'jsonrpc': '2.0', 'id': rid, 'error': {
+                    'code': 4001, 'message': 'permission_denied', 'data': {'reason': 'permission_denied'}}}
         profile = params.get('profile')
         if isinstance(profile, str) and profile:
             try:
@@ -264,6 +274,9 @@ class AuthorityConnection:
                         'data': {'reason': 'unknown_method'}}}
                 else:
                     result = await handlers[method](ref, params)
+            if claim is not None and method == 'kanban.run':
+                self._kanban_ticket_receipt = {'session_id': result['session_id'],
+                                               'admission_id': result['receipt']['admission_id']}
             check_params_accepted(contract, original_params)
             check_result(contract, result)
             return {'jsonrpc': '2.0', 'id': rid, 'result': result}

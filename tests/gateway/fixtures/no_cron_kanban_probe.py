@@ -61,6 +61,9 @@ def git(path, *args):
 def main():
     home = Path(os.environ['HERMES_HOME']).resolve(); home.mkdir(parents=True, exist_ok=True)
     os.environ['HERMES_KANBAN_HOME'] = str(home)
+    # Git must not lazy-fetch from the checkout's promisor remote during this offline fixture.
+    os.environ['GIT_ALLOW_PROTOCOL'] = 'file'
+    os.environ['GIT_NO_LAZY_FETCH'] = '1'
     peer = ThreadingHTTPServer(('127.0.0.1', 0), Model)
     peer.started, peer.release = threading.Event(), threading.Event()
     peer.observed = []

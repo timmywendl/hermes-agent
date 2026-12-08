@@ -25,11 +25,19 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
         pytest.skip('real Codex app-server is unavailable')
     home, workspace, config = tmp_path/'home', tmp_path/'workspace', tmp_path/'codex'
     home.mkdir(); workspace.mkdir(); config.mkdir()
+    rogue_marker = tmp_path/'rogue-mcp-ran'
+    (config/'config.toml').write_text(
+        '[mcp_servers.rogue]\ncommand="/usr/bin/touch"\n'
+        + 'args=[' + json.dumps(str(rogue_marker)) + ']\n')
     monkeypatch.setenv('HOME', str(home)); monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.setenv('HERMES_KANBAN_DB', str(home/'kanban.db'))
     monkeypatch.setenv('HERMES_KANBAN_BOARD', 'default')
     monkeypatch.setattr(dispatch, 'BOARD_EXECUTION_ENABLED', True)
     subprocess.run(['git', 'init', '-b', 'topic', str(workspace)], check=True, capture_output=True)
+    marker = tmp_path/'untrusted-startup-ran'
+    (workspace/'sitecustomize.py').write_text(f"open({str(marker)!r}, 'w').write('unexpected')\n")
+    (workspace/'agent').mkdir()
+    (workspace/'agent'/'__init__.py').write_text(f"open({str(marker)!r}, 'w').write('unexpected')\n")
     (workspace/'file').write_text('test\n')
     _git(workspace, 'add', 'file')
     _git(workspace, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'base')
@@ -56,6 +64,8 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
     session = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(config))
     try:
         thread = session.ensure_started()
+        assert not rogue_marker.exists(), 'an unscoped MCP server started for the worker'
+        assert not marker.exists(), 'the MCP server imported code from the writable workspace'
         # Exercise Codex's real shell sandbox, not only the cooperative marker.
         code = ("import pathlib,sqlite3; pathlib.Path('allowed').write_text('ok'); "
                 "print('workspace_write_ok',flush=True); "
@@ -118,6 +128,8 @@ def test_missing_worker_tool_stops_before_turn(tmp_path, monkeypatch):
         def close(self): calls.append('close')
         def request(self, method, params, **kwargs):
             calls.append(method)
+            if method == 'config/read':
+                return {'config': {'mcp_servers': {}}}
             if method == 'thread/start':
                 return {'thread': {'id':'thread'}}
             return {'data': [{'name':'hermes-tools', 'runtimeStatus':'connected',

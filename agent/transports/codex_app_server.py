@@ -123,11 +123,16 @@ class CodexAppServerClient:
         if owned_task:
             # The managed worker needs its own interpreter and server, even when
             # the user's general Codex MCP configuration disables hermes-tools.
+            trusted_root = str(Path(__file__).resolve().parents[2])
+            python_args = (["-P"] if sys.version_info >= (3, 11) else []) + [
+                "-m", "agent.transports.hermes_tools_mcp_server",
+            ]
             cmd += [
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.enabled=true',
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.command={json.dumps(sys.executable)}',
-                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.args=["-m","agent.transports.hermes_tools_mcp_server"]',
-                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.PYTHONPATH={json.dumps(str(Path(__file__).resolve().parents[2]))}',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.args={json.dumps(python_args)}',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.cwd={json.dumps(trusted_root)}',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.PYTHONPATH={json.dumps(trusted_root)}',
             ]
             if os.environ.get("HERMES_HOME"):
                 cmd += ["-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.HERMES_HOME={json.dumps(os.environ["HERMES_HOME"])}']

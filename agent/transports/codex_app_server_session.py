@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -274,6 +275,8 @@ class CodexAppServerSession:
         if self._client is None:
             self._client = self._client_factory(codex_bin=self._codex_bin, codex_home=self._codex_home)
             self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
+            if owned_kanban_task():
+                self._isolate_worker_mcp_config()
         # Permissions are NOT sent on thread/start: codex gates ``thread/start.permissions``
         # behind experimentalApi + a matching ``[permissions]`` table in ~/.codex/config.toml.
         # Hermes supplies the agent identity through its own system prompt; ``personality: "none"`` strips
@@ -313,6 +316,36 @@ class CodexAppServerSession:
                 raise
         self._thread_id = thread_id
         return thread_id
+
+    def _isolate_worker_mcp_config(self) -> None:
+        """Disable configured third-party MCP servers before creating the worker thread."""
+        assert self._client is not None
+        try:
+            response = self._client.request("config/read", {"cwd": self._cwd, "includeLayers": False}, timeout=10)
+            servers = response["config"]["mcp_servers"]
+            if not isinstance(servers, dict):
+                raise ValueError("invalid MCP configuration")
+            others = [name for name, config in servers.items()
+                      if name != HERMES_TOOLS_MCP_SERVER_NAME and config.get("enabled", True)]
+            if not others:
+                return
+            if any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in others):
+                raise ValueError("unsupported MCP server name")
+            self._client.close()
+            args = [item for name in others for item in ("-c", f"mcp_servers.{name}.enabled=false")]
+            self._client = self._client_factory(codex_bin=self._codex_bin, codex_home=self._codex_home, extra_args=args)
+            self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
+            effective = self._client.request("config/read", {"cwd": self._cwd, "includeLayers": False}, timeout=10)
+            entries = effective["config"]["mcp_servers"]
+            if not isinstance(entries, dict) or any(
+                name != HERMES_TOOLS_MCP_SERVER_NAME and config.get("enabled", True)
+                for name, config in entries.items()
+            ):
+                raise ValueError("unscoped MCP server remains enabled")
+        except Exception as exc:
+            self._client.close()
+            self._client = None
+            raise CodexAppServerError(code=-32000, message=f"worker MCP isolation failed: {exc}") from exc
 
     def _verify_worker_mcp(self, thread_id: str) -> None:
         """Do not start a worker turn until Codex has discovered its tools."""

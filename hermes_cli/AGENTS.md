@@ -145,68 +145,12 @@ The stage-by-stage contract: `website/docs/developer-guide/cli-internals.md` § 
 
 ## Profiles (multi-instance)
 
-`_apply_profile_override()` in `hermes_cli/main.py` sets `HERMES_HOME` before any module import for
-single-profile commands (`hermes -p x <cmd>`), so there `get_hermes_home()` scopes to the active
-profile. The multiplex gateway and the Desktop/dashboard `serve` backend instead bind the active
-profile per activity via a contextvar override while `os.environ["HERMES_HOME"]` keeps the launch
-profile — a module constant or import-time read there freezes to the launch profile (rules in
-root). Profiles are independent
-islands by design — no live config inheritance; `--clone` copies at creation, minus messaging
-channels (`profile_channels.py`: ownership-based inventory evaluated in the SOURCE's plugin scope —
-adapter-declared keys + canonical/alias prefixes + `GATEWAY_ALLOW*`/`GATEWAY_RELAY_*`; prefixes shared
-with tools (`TWILIO_`/`EMAIL_`, plus a plugin platform's `shared_env_prefixes`) are stripped only when the source runs that adapter; never a hand
-list; a platform that left core keeps its ownership from its `LEFT_CORE` row while the plugin is absent). `--clone-channels` opts in and its live-multiplexer refusal lives in `create_profile` (CLI, REST
-and TUI all go through it). Clones are built in `profiles/.<name>.staging-<pid>` (hidden → invisible to
-`_iter_named_profile_dirs` and the hot-serve rescan) and published by one `os.rename` after the strip;
-symlinked `.env`/`config.yaml` are materialized first so a clone never writes through to its source. Multiplex
-(`gateway.multiplex_profiles`) secret-scope rules: `gateway/AGENTS.md`. The served set is
-`profiles.py::profiles_to_serve(multiplex=True)` = default + every live dir under `profiles/` — live =
-carries an identity marker (`hermes_constants.named_profile_has_identity`: `config.yaml`/`.env`/`SOUL.md`/
-`profile.yaml`/`auth.json`/`state.db`) and is not tombstoned. A marker-less dir (cron/log side-effect
-shell, stray infrastructure dir) is never listed, served, ticked, `.env`-backfilled or resolvable via `-p`
-(#95188, #99392); `profile create` replaces it only when it is also tombstoned (a live marker-less dir may hold user
-files — fail closed, never rmtree). A dangling symlinked marker still counts as identity (`is_symlink()`).
-`tools/bot_mode_probe._roster` (Bot Mode teammate roster, `bot_relay.deliver` target check) applies the same
-predicate. There is no allowlist (`gateway.multiplex_profile_allowlist` was retired in config v43).
-Enumeration is a pure read: never `mkdir` a profile home from a served path (`SessionDB`, logging,
-cron all go through `mkdir_under_hermes_home` / `_ensure_cron_dir`, which refuse a deleted or
-missing named profile, #94590). Process-global per-profile slots (MCP discovery in `mcp_startup.py`,
-tool registry overlays) key on `hermes_constants.hermes_home_key()`, never a single flag.
-`gateway.multiplex_profiles` defaults to **on**, but `GatewayConfig` keeps an unset flag `None` and
-`gateway_multiplex_mode.resolve_multiplex_mode` settles it once per boot (called from
-`load_gateway_config_for_runner`): default profile, >= 2 profiles, no standalone secondary gateway,
-no preflight blocker, migratable host → `True`; else `False` + a logged reason. Explicit values pass
-through. CLI/dashboard readers use `default_gateway_multiplexes` (live `served_profiles` record, then
-the explicit flag) — never the merged default, which would guess a verdict only the gateway makes.
-Migration from per-profile gateways: `hermes_cli/gateway_migrate.py` (`hermes gateway migrate
---multiplex`, the only mode — `--standalone` is deleted and a per-profile fleet is not a supported
-target; table-driven `_PREFLIGHT_CHECKS`; manifest `<default>/gateway_migration.json` = UNFINISHED,
-a re-run resumes from it; a named profile's `gateway install|start|run` refuse without `--force` via
-`gateway.py::_named_profile_refused_under_multiplexer`, dashboard twin
-`web_server_gateway.py::multiplexed_profile_refusal`);
-`update_cmd_fleet_verify._verify_fleet_after_update` calls `maybe_auto_migrate_after_update` on the success
-path only; `gateway_migrate_guards.py` holds the auto-path-only refusals (table `_AUTO_MIGRATION_GUARDS`:
-other service domain / UNIX user / HERMES_HOME outside `profiles/` — notices for the explicit command,
-blockers for the hook) and the `gateway.auto_multiplex_migration` opt-out (#109954). Blockers reuse `GatewayRunner._adapter_credential_fingerprint` and `platform_binds_port`;
-"has a `/p/<profile>/` ingress" is the adapter class attribute `serves_profile_prefix` — set it on a
-new HTTP-inbound adapter when it answers the prefix, never extend a list here.
-`hermes gateway restart` for a gateway Hermes did not install (custom launchd agent / unit running
-`gateway run --external-supervisor`): `gateway_supervised_restart.py` — the gateway's SELF-declared
-supervisor (control-socket `identify` answering anything but `manual`, OR the argv marker) decides; hand back via SIGUSR1 and wait
-for a fresh supervised PID, never stop + foreground `run_gateway` (that stamps the CLI's PID and wedges
-every KeepAlive respawn, #110637).
-
-Service installs are a matrix, not a unit file: `gateway.py::generate_systemd_unit(system=,
-run_as_user=)` (systemd unit generation / `systemd_unit_is_current` / `refresh_systemd_unit_if_needed` are PM-aware facade owners; user unit AND `--system` unit with `User=`; an unresolvable `User=` is a blocker,
-never a dir-owner fallback), `gateway_launchd.py::generate_launchd_plist` (`gui/<uid>` then `user/<uid>` domains, never a
-`~/Library/LaunchAgents` glob; the whole launchd backend — plist refresh, `launchctl` bootstrap/kickstart,
-`launchd_start/stop/restart/status`, detached-process degrade — lives in that sibling, with the domain cache
-`_resolved_launchd_domain` staying a facade global), Windows Scheduled Task and the Desktop-spawned backend all carry the
-profile's `HERMES_HOME` (and `HOME` for the service user) explicitly — a supervisor starts with an
-empty environment, so the env override that makes `-p` work interactively does not exist there. A
-change to install/restart/status regenerates and diffs every kind; both user and system units are
-recorded when both exist. Process liveness is `(pid, start_time)` or the canonical matchers
-(`gateway.status.live_gateway_pid_for_home`), never bare PID existence.
+Profiles are independent islands; do not inherit live configuration or leak secrets across profiles.
+Single-profile CLI binds `HERMES_HOME` early; multiplex and Desktop bind per activity, so never
+cache a profile path at import time. Enumeration must not create or delete profile homes. Clone
+through the existing profile ownership inventory and atomic staging path; never hand-list secrets.
+Gateway profile-scope rules are in `gateway/AGENTS.md`. For migration, service lifecycle, identity,
+clone and multiplex details see [Profiles: multi-instance support](../website/docs/developer-guide/cli-internals.md#profiles-multi-instance-support).
 
 ## Nous free tier (`hermes_cli/anon_auth.py`)
 

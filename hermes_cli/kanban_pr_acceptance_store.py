@@ -33,6 +33,10 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, expected_claim_
     # Publication binds once. Retrying cannot replace the task's PR with a green sibling.
     if match and contract == match[1]:
         with write_txn(conn):
+            if expected_claim_lock is not None:
+                from hermes_cli.kanban_db import _expected_live_worker_claim
+                if not _expected_live_worker_claim(conn, task_id, expected_run_id, expected_claim_lock):
+                    return False
             if _snapshot(conn, task_id) != snapshot:
                 return False
             conn.execute("UPDATE tasks SET completion_contract=? WHERE id=?", (published_pr, task_id))

@@ -876,7 +876,8 @@ def _handle_schedule(args: dict, **kw) -> str:
                f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine external "
                "blocker, or kanban_complete so the completion judge can evaluate it.")
         ok = kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
+            conn, tid, reason=reason, expected_run_id=_worker_run_id(tid),
+            expected_claim_lock=_own_task_env(tid, "HERMES_KANBAN_CLAIM_LOCK"))
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
 
@@ -952,9 +953,12 @@ def _handle_heartbeat(args: dict, **kw) -> str:
     with _board(args.get("board")) as (kb, conn):
         # The dispatcher pins HERMES_KANBAN_CLAIM_LOCK at spawn; the default
         # claimer covers locally-driven workers that bypassed the dispatcher.
-        kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))
+        lock = _own_task_env(tid, "HERMES_KANBAN_CLAIM_LOCK")
+        run_id = _worker_run_id(tid)
+        claimed = kb.heartbeat_claim(conn, tid, claimer=lock, expected_run_id=run_id if lock else None)
+        _check(claimed, f"could not heartbeat {tid} (worker claim is no longer current)")
         ok = kbd.heartbeat_worker(
-            conn, tid, note=args.get("note"), expected_run_id=_worker_run_id(tid))
+            conn, tid, note=args.get("note"), expected_run_id=run_id, expected_claim_lock=lock)
         _check(ok, f"could not heartbeat {tid} (unknown id or not running)")
         return _ok(task_id=tid)
 

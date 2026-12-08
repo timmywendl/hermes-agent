@@ -86,6 +86,7 @@ def _worker_call_guard(args: dict[str, Any], *, conn=None) -> str:
     import time
     from contextlib import closing
     from pathlib import Path
+    from hermes_cli.kanban_db import _to_epoch
 
     task_id = os.environ.get("HERMES_KANBAN_TASK", "")
     lock = os.environ.get("HERMES_KANBAN_CLAIM_LOCK", "")
@@ -103,8 +104,12 @@ def _worker_call_guard(args: dict[str, Any], *, conn=None) -> str:
             "FROM tasks t JOIN task_runs r ON r.id=t.current_run_id AND r.task_id=t.id WHERE t.id=?",
             (task_id,),
         ).fetchone()
+        try:
+            expires = _to_epoch(row[5]) if row else None
+        except (TypeError, ValueError, OverflowError):
+            expires = None
         if (not row or tuple(row[:5]) != ("running", run_id, lock, "running", lock)
-                or not row[5] or row[5] <= int(time.time())):
+                or expires is None or expires <= int(time.time())):
             raise ValueError("worker MCP claim is no longer current")
     if conn is not None:
         verify(conn)

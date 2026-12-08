@@ -27,8 +27,10 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
     home, workspace, config = tmp_path/'home', tmp_path/'workspace', tmp_path/'codex'
     home.mkdir(); workspace.mkdir(); config.mkdir()
     rogue_marker = tmp_path/'rogue-mcp-ran'
+    notify_marker = tmp_path/'notify-ran'
     (config/'config.toml').write_text(
-        '[mcp_servers.rogue]\ncommand="/usr/bin/touch"\n'
+        'notify=["/usr/bin/touch",' + json.dumps(str(notify_marker)) + ']\n'
+        + '[mcp_servers.rogue]\ncommand="/usr/bin/touch"\n'
         + 'args=[' + json.dumps(str(rogue_marker)) + ']\n'
         + '[projects.' + json.dumps(str(workspace)) + ']\ntrust_level="trusted"\n')
     project_marker = tmp_path/'project-mcp-ran'
@@ -74,7 +76,9 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
         probe.initialize(client_name='probe', client_title='probe', client_version='1')
         effective = probe.request('config/read', {'cwd':str(workspace), 'includeLayers':False}, timeout=10)
         assert {'rogue', 'project_rogue'} <= effective['config']['mcp_servers'].keys()
+        assert effective['config']['notify'] == []
         assert not rogue_marker.exists() and not project_marker.exists()
+        assert not notify_marker.exists()
     finally:
         probe.close()
     session = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(config))

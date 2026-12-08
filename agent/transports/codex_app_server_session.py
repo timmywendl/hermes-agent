@@ -346,6 +346,8 @@ class CodexAppServerSession:
         assert self._client is not None
         try:
             response = self._client.request("config/read", {"cwd": self._cwd, "includeLayers": False}, timeout=10)
+            if response["config"].get("notify") not in (None, []):
+                raise ValueError("unscoped Codex notification command remains enabled")
             servers = response["config"]["mcp_servers"]
             if not isinstance(servers, dict):
                 raise ValueError("invalid MCP configuration")
@@ -362,6 +364,8 @@ class CodexAppServerSession:
                                                 extra_args=args, cwd=self._cwd)
             self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
             effective = self._client.request("config/read", {"cwd": self._cwd, "includeLayers": False}, timeout=10)
+            if effective["config"].get("notify") not in (None, []):
+                raise ValueError("unscoped Codex notification command remains enabled")
             entries = effective["config"]["mcp_servers"]
             if isinstance(entries, dict):
                 validate_server(entries)

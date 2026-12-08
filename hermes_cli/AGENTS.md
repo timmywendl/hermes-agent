@@ -150,7 +150,7 @@ Single-profile CLI binds `HERMES_HOME` early; multiplex and Desktop bind per act
 cache a profile path at import time. Enumeration must not create or delete profile homes. Clone
 through the existing profile ownership inventory and atomic staging path; never hand-list secrets.
 Gateway profile-scope rules are in `gateway/AGENTS.md`. For migration, service lifecycle, identity,
-clone and multiplex details see `website/docs/developer-guide/cli-internals.md` § Profiles.
+clone and multiplex details see [Profiles: multi-instance support](../website/docs/developer-guide/cli-internals.md#profiles-multi-instance-support).
 
 ## Nous free tier (`hermes_cli/anon_auth.py`)
 

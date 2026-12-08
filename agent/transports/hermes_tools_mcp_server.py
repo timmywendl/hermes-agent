@@ -67,6 +67,65 @@ EXPOSED_TOOLS: tuple[str, ...] = (
     "kanban_create", "kanban_unblock", "kanban_link",
 )
 
+WORKER_REQUIRED_TOOLS = frozenset({
+    "kanban_show", "kanban_heartbeat", "kanban_comment", "kanban_request_review",
+    "kanban_publication_intent",
+})
+_WORKER_KANBAN_TOOLS = frozenset({
+    "kanban_show", "kanban_heartbeat", "kanban_comment", "kanban_request_review",
+    "kanban_complete", "kanban_block", "kanban_schedule", "kanban_request_changes",
+})
+_ORCHESTRATOR_KANBAN_TOOLS = frozenset({
+    "kanban_show", "kanban_list", "kanban_comment", "kanban_create", "kanban_unblock", "kanban_link",
+})
+
+
+def _worker_call_guard(args: dict[str, Any], *, conn=None) -> str:
+    """Check current native claim before each MCP operation, including reads."""
+    import sqlite3
+    import time
+    from contextlib import closing
+    from pathlib import Path
+
+    task_id = os.environ.get("HERMES_KANBAN_TASK", "")
+    lock = os.environ.get("HERMES_KANBAN_CLAIM_LOCK", "")
+    try:
+        run_id = int(os.environ.get("HERMES_KANBAN_RUN_ID", ""))
+    except ValueError:
+        run_id = 0
+    if not task_id or not lock or run_id < 1 or args.get("task_id", task_id) != task_id:
+        raise ValueError("worker MCP operation requires its exact Task, Run and Claim")
+    if args.get("board") not in (None, os.environ.get("HERMES_KANBAN_BOARD")):
+        raise ValueError("worker MCP operation cannot select another Board")
+    def verify(conn):
+        row = conn.execute(
+            "SELECT t.status,t.current_run_id,t.claim_lock,r.status,r.claim_lock,t.claim_expires "
+            "FROM tasks t JOIN task_runs r ON r.id=t.current_run_id AND r.task_id=t.id WHERE t.id=?",
+            (task_id,),
+        ).fetchone()
+        if (not row or tuple(row[:5]) != ("running", run_id, lock, "running", lock)
+                or not row[5] or row[5] <= int(time.time())):
+            raise ValueError("worker MCP claim is no longer current")
+    if conn is not None:
+        verify(conn)
+    else:
+        board = Path(os.environ["HERMES_KANBAN_DB"]).resolve(strict=True)
+        with closing(sqlite3.connect(board.as_uri() + "?mode=ro", uri=True)) as current:
+            verify(current)
+    return task_id
+
+
+def _worker_comment(args: dict[str, Any]) -> str:
+    """Bind the comment's native write to the still-current claim atomically."""
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
+    from tools.kanban_tools import _persisted_identity, _redact, _require_text
+
+    body = _redact(_require_text(args, "body"))
+    with kbc.connect_closing() as conn, kb.write_txn(conn):
+        task_id = _worker_call_guard(args, conn=conn)
+        comment_id = kb.add_comment(conn, task_id, author=_persisted_identity(), body=body)
+    return json.dumps({"task_id": task_id, "comment_id": comment_id})
+
 
 def _build_server() -> Any:
     """Create the MCP server with Hermes tools attached (lazy imports: importable without ``mcp``)."""
@@ -92,7 +151,7 @@ def _build_server() -> Any:
     # Authoritative Hermes schemas so MCP clients see the same parameter docs the model does.
     all_defs = {
         td["function"]["name"]: td["function"]
-        for td in (get_tool_definitions(quiet_mode=True) or [])
+        for td in (get_tool_definitions(quiet_mode=True, skip_tool_search_assembly=True) or [])
         if isinstance(td, dict) and td.get("type") == "function"
     }
 
@@ -103,7 +162,12 @@ def _build_server() -> Any:
         def _dispatch(**kwargs: Any) -> str:
             try:
                 # Drop None so unset optionals aren't forwarded to the handler.
-                return handle_function_call(tool_name, {k: v for k, v in kwargs.items() if v is not None})
+                args = {k: v for k, v in kwargs.items() if v is not None}
+                if owned and tool_name.startswith("kanban_"):
+                    if tool_name == "kanban_comment":
+                        return _worker_comment(args)
+                    _worker_call_guard(args)
+                return handle_function_call(tool_name, args)
             except Exception as exc:
                 logger.exception("tool %s raised", tool_name)
                 return json.dumps({"error": str(exc), "tool": tool_name})
@@ -114,8 +178,24 @@ def _build_server() -> Any:
         _dispatch.__annotations__ = {**annots, "return": str}
         return _dispatch
 
+    from agent.delegation_context import is_dispatcher_owned_worker_context
+
+    owned = os.environ.get("HERMES_KANBAN_TASK", "") != "" and is_dispatcher_owned_worker_context()
+    if owned and any(not os.environ.get(key) for key in (
+        "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_DB",
+    )):
+        raise RuntimeError("worker MCP requires the exact Task, Run, Claim and Board")
+    if owned:
+        _worker_call_guard({})
     exposed_count = 0
+    exposed = set()
     for name in EXPOSED_TOOLS:
+        if owned and name not in _WORKER_KANBAN_TOOLS:
+            continue
+        if name.startswith("kanban_") and name not in (
+            _WORKER_KANBAN_TOOLS if owned else _ORCHESTRATOR_KANBAN_TOOLS
+        ):
+            continue
         spec = all_defs.get(name)
         if spec is None:
             logger.debug("skipping %s — not registered in this Hermes process", name)
@@ -128,6 +208,16 @@ def _build_server() -> Any:
             # Older mcp SDK: decorator-style registration; __signature__ still drives schema.
             mcp.tool(name=name, description=description)(_make_handler(name, params_schema, description))
         exposed_count += 1
+        exposed.add(name)
+
+    if owned:
+        from agent.transports.kanban_publication_mcp import publication_intent
+
+        mcp.add_tool(publication_intent, name="kanban_publication_intent")
+        exposed.add("kanban_publication_intent")
+        missing = WORKER_REQUIRED_TOOLS - exposed
+        if missing:
+            raise RuntimeError(f"worker MCP missing required coordination tools: {sorted(missing)}")
 
     logger.info("hermes-tools MCP server registered %d/%d tools", exposed_count, len(EXPOSED_TOOLS))
     return mcp

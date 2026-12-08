@@ -13,8 +13,10 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
 from agent.deadline import kill_process_tree
@@ -119,21 +121,30 @@ class CodexAppServerClient:
         # the whole executor process ownership.
         owned_task = os.environ.get("HERMES_KANBAN_TASK") and is_dispatcher_owned_worker_context()
         if owned_task:
+            # The managed worker needs its own interpreter and server, even when
+            # the user's general Codex MCP configuration disables hermes-tools.
+            cmd += [
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.enabled=true',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.command={json.dumps(sys.executable)}',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.args=["-m","agent.transports.hermes_tools_mcp_server"]',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.PYTHONPATH={json.dumps(str(Path(__file__).resolve().parents[2]))}',
+            ]
+            if os.environ.get("HERMES_HOME"):
+                cmd += ["-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.HERMES_HOME={json.dumps(os.environ["HERMES_HOME"])}']
             for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
                 if key in os.environ:
                     cmd += ["-c", f"mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{key}={json.dumps(os.environ[key])}"]
             cmd += ["-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{DELEGATED_CHILD_ENV_MARKER}=""']
         spawn_env = delegated_child_subprocess_env(spawn_env)
-        # Kanban workers must write handoff/status to the board DB outside the
-        # workspace: keep the sandbox on, add the Kanban root as writable.
+        # Only the MCP server writes the board. The model-driven shell must not
+        # receive a writable board root, including for direct SQLite access.
         if owned_task:
-            kanban_db = spawn_env.get("HERMES_KANBAN_DB")
-            default_root = os.path.join(spawn_env.get("HERMES_HOME", os.path.expanduser("~/.hermes")), "kanban")
-            kanban_root = os.path.dirname(kanban_db) if kanban_db else spawn_env.get("HERMES_KANBAN_ROOT", default_root)
             cmd += [
                 "-c", 'sandbox_mode="workspace-write"',
-                "-c", f'sandbox_workspace_write.writable_roots=["{kanban_root}"]',
+                "-c", "sandbox_workspace_write.writable_roots=[]",
                 "-c", "sandbox_workspace_write.network_access=false",
+                "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
             ]
         # Codex emits tracing to stderr; default WARN keeps it quiet for users.
         spawn_env.setdefault("RUST_LOG", "warn")

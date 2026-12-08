@@ -1,0 +1,128 @@
+"""Real Codex App Server -> hermes-tools MCP against a disposable board."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from agent.transports.codex_app_server_session import CodexAppServerSession
+from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_dispatch as dispatch
+from hermes_cli.profiles import create_profile
+
+
+def _git(path: Path, *args: str) -> str:
+    return subprocess.check_output(['git', '-C', str(path), *args], text=True).strip()
+
+
+@pytest.mark.platforms('posix')
+def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
+    codex = shutil.which('codex')
+    assert codex, 'real Codex app-server is required for this integration test'
+    home, workspace, config = tmp_path/'home', tmp_path/'workspace', tmp_path/'codex'
+    home.mkdir(); workspace.mkdir(); config.mkdir()
+    monkeypatch.setenv('HOME', str(home)); monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(home/'kanban.db'))
+    monkeypatch.setenv('HERMES_KANBAN_BOARD', 'default')
+    monkeypatch.setattr(dispatch, 'BOARD_EXECUTION_ENABLED', True)
+    subprocess.run(['git', 'init', '-b', 'topic', str(workspace)], check=True, capture_output=True)
+    (workspace/'file').write_text('test\n')
+    _git(workspace, 'add', 'file')
+    _git(workspace, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'base')
+    head = _git(workspace, 'rev-parse', 'HEAD')
+    create_profile('reviewer', no_alias=True)
+    kb.init_db()
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title='test', body=json.dumps({'publication_protocol':'wave2_v1',
+            'publication_target':{'repo':'acme/repo','base':'main','branch':'topic'}}),
+            created_by='ai-colleague-stage3', assignee='default', completion_contract='acme/repo',
+            workspace_kind='worktree', workspace_path=str(workspace), branch_name='topic')
+        task = kb.claim_task(conn, task_id, claimer='test:claim')
+        assert task
+    monkeypatch.setenv('HERMES_KANBAN_TASK', task_id)
+    monkeypatch.setenv('HERMES_KANBAN_RUN_ID', str(task.current_run_id))
+    monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', task.claim_lock)
+    fakebin = tmp_path/'bin'; fakebin.mkdir(); gh = fakebin/'gh'
+    gh.write_text('#!/usr/bin/python3\nimport json,sys\ne=sys.argv[2]\n'
+        + f'head={head!r}\n'
+        + 'v=([[]] if "/pulls?" in e else {"object":{"sha":head}} if "/git/ref/" in e else '
+        + '{"state":"open","draft":True,"head":{"sha":head,"ref":"topic","repo":{"full_name":"acme/repo"}},"base":{"ref":"main"}})\nprint(json.dumps(v))\n')
+    gh.chmod(0o700)
+    monkeypatch.setenv('PATH', str(fakebin)+os.pathsep+os.environ['PATH'])
+    session = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(config))
+    try:
+        thread = session.ensure_started()
+        # Exercise Codex's real shell sandbox, not only the cooperative marker.
+        code = ("import pathlib,sqlite3; pathlib.Path('allowed').write_text('ok'); "
+                "print('workspace_write_ok',flush=True); "
+                f"open({str(home / 'kanban.db')!r},'rb').read(16); "
+                "print('board_read_ok',flush=True); "
+                f"sqlite3.connect({str(home / 'kanban.db')!r}).execute('CREATE TABLE escape_probe(x)')")
+        shell = session._client.request('command/exec', {'command':['/usr/bin/python3','-c',code],
+            'cwd':str(workspace), 'timeoutMs':10000, 'sandboxPolicy':{'type':'workspaceWrite',
+                'writableRoots':[str(workspace)], 'networkAccess':False,
+                'excludeSlashTmp':True, 'excludeTmpdirEnvVar':True}}, timeout=20)
+        assert shell['exitCode'] != 0 and 'workspace_write_ok' in shell['stdout'] and 'board_read_ok' in shell['stdout'], shell
+        with kbc.connect_closing() as conn:
+            assert not conn.execute("select 1 from sqlite_master where name='escape_probe'").fetchone()
+        def call(tool, args):
+            r=session._client.request('mcpServer/tool/call', {'threadId':thread,'server':'hermes-tools',
+                'tool':tool,'arguments':args}, timeout=30)
+            assert not r.get('isError'), r
+            return json.loads(r['content'][0]['text'])
+        shown = call('kanban_show', {})
+        assert shown.get('task', {}).get('id') == task_id, shown
+        assert 'error' in call('kanban_show', {'task_id':'t_wrong'})
+        for key, wrong, correct in (
+            ('HERMES_KANBAN_RUN_ID', str(task.current_run_id + 1), str(task.current_run_id)),
+            ('HERMES_KANBAN_CLAIM_LOCK', 'wrong-claim', task.claim_lock),
+        ):
+            monkeypatch.setenv(key, wrong)
+            isolated = tmp_path/('codex-'+key); isolated.mkdir()
+            stale = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(isolated))
+            try:
+                with pytest.raises(Exception, match='worker MCP'):
+                    stale.ensure_started()
+            finally:
+                stale.close()
+                monkeypatch.setenv(key, correct)
+        assert 'error' not in call('kanban_heartbeat', {'note':'alive'})
+        assert 'error' not in call('kanban_comment', {'task_id':task_id, 'body':'test note'})
+        args={'repo':'acme/repo','base':'main','branch':'topic','head':head}
+        assert call('kanban_publication_intent', args)['status']=='INTENT_RECORDED'
+        assert call('kanban_publication_intent', {**args,'attempt':True})['status']=='ATTEMPT_RESERVED'
+        assert 'error' in call('kanban_publication_intent', {**args,'attempt':True})
+        result=call('kanban_request_review', {'summary':'ready', 'reviewer':'reviewer',
+            'metadata':{'published_pr':'https://github.com/acme/repo/pull/1','head_sha':head}})
+        assert 'error' not in result, result
+        with kbc.connect_closing() as conn:
+            assert kb.get_task(conn, task_id).status == 'review'
+            assert conn.execute("select count(*) from task_events where task_id=? and kind='wave2_publication_attempt'", (task_id,)).fetchone()[0] == 1
+    finally:
+        session.close()
+
+
+def test_missing_worker_tool_stops_before_turn(tmp_path, monkeypatch):
+    from agent.transports.codex_app_server import CodexAppServerError
+
+    calls = []
+    class Client:
+        def __init__(self, **kwargs): pass
+        def initialize(self, **kwargs): pass
+        def close(self): calls.append('close')
+        def request(self, method, params, **kwargs):
+            calls.append(method)
+            if method == 'thread/start':
+                return {'thread': {'id':'thread'}}
+            return {'data': [{'name':'hermes-tools', 'runtimeStatus':'connected',
+                              'tools':{'kanban_show': {}}, 'toolsError':None}]}
+    monkeypatch.setenv('HERMES_KANBAN_TASK', 't_disposable')
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path/'outside.db'))
+    workspace = tmp_path/'workspace'; workspace.mkdir()
+    session=CodexAppServerSession(cwd=str(workspace), client_factory=Client)
+    with pytest.raises(CodexAppServerError, match='missing required tools'):
+        session.ensure_started()
+    assert 'close' in calls and 'turn/start' not in calls

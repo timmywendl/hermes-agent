@@ -155,12 +155,26 @@ def test_real_stdio_inventory_keeps_worker_lifecycle_scoped(tmp_path, monkeypatc
             await session.initialize()
             return {tool.name: tool for tool in (await session.list_tools()).tools}
 
-    owned = env | {'HERMES_KANBAN_TASK': 'synthetic-task', 'HERMES_KANBAN_RUN_ID': '42',
-                   'HERMES_KANBAN_CLAIM_LOCK': 'synthetic-claim',
-                   'HERMES_KANBAN_DB': str(tmp_path / 'kanban.db')}
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_dispatch as dispatch
+    monkeypatch.setattr(dispatch, 'BOARD_EXECUTION_ENABLED', True)
+    board = tmp_path / 'kanban.db'
+    kb.init_db(db_path=board)
+    with kbc.connect_closing(db_path=board) as conn:
+        task_id = kb.create_task(conn, title='disposable', assignee='default')
+        task = kb.claim_task(conn, task_id, claimer='inventory')
+        assert task
+    owned = env | {'HERMES_KANBAN_TASK': task_id, 'HERMES_KANBAN_RUN_ID': str(task.current_run_id),
+                   'HERMES_KANBAN_CLAIM_LOCK': task.claim_lock,
+                   'HERMES_KANBAN_DB': str(board)}
     tools = asyncio.run(inventory(owned))
     assert {'kanban_block', 'kanban_complete', 'kanban_comment', 'kanban_heartbeat'} <= tools.keys()
+    assert all(name.startswith('kanban_') for name in tools)
     assert 'reason' in tools['kanban_block'].input_schema['properties']
     assert not {'kanban_list', 'kanban_unblock'} & tools.keys()
     for unowned in (env, owned | {DELEGATED_CHILD_ENV_MARKER: str(tmp_path)}):
         assert not {name for name in asyncio.run(inventory(unowned)) if name.startswith('kanban_')}
+    # Even an explicitly opted-in interactive profile gets no worker lifecycle interface.
+    (tmp_path / 'config.yaml').write_text('toolsets: [kanban]\n')
+    interactive = asyncio.run(inventory(env))
+    assert 'kanban_show' in interactive
+    assert not {'kanban_heartbeat', 'kanban_request_review', 'kanban_publication_intent'} & interactive.keys()

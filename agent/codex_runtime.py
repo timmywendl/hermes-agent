@@ -496,6 +496,16 @@ def _codex_developer_instructions(agent) -> str:
     developer_instructions = getattr(agent, "_cached_system_prompt", None) or ""
     if getattr(agent, "ephemeral_system_prompt", None):
         developer_instructions = (developer_instructions + "\n\n" + agent.ephemeral_system_prompt).strip()
+    from agent.delegation_context import owned_kanban_task
+    if owned_kanban_task():
+        developer_instructions += (
+            "\n\nFor this claimed Kanban worker, use the hermes-tools MCP tools for coordination. "
+            "When the task requires `hermes kanban publication-intent`, use "
+            "`kanban_publication_intent` with the exact repo, base, branch and commit HEAD; "
+            "set attempt=true only immediately before the one PR-create attempt. If a reservation "
+            "fails or its result is unknown, stop and ask the operator to reconcile; never retry "
+            "creation. Reconciliation is operator-only. Do not write the board from shell."
+        )
     return developer_instructions
 
 

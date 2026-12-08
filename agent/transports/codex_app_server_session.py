@@ -262,6 +262,13 @@ class CodexAppServerSession:
         """Spawn, handshake, and ``thread/start`` (or ``thread/resume`` for a stored id); idempotent, returns
         the codex thread id. A failed resume raises :class:`CodexThreadResumeError` once; the next call
         starts a fresh thread on the same handshaken client."""
+        from agent.delegation_context import owned_kanban_task
+
+        if owned_kanban_task():
+            from pathlib import Path
+            board = os.environ.get("HERMES_KANBAN_DB", "")
+            if not board or Path(board).resolve().is_relative_to(Path(self._cwd).resolve()):
+                raise CodexAppServerError(code=-32000, message="worker Board must be outside the writable workspace")
         if self._thread_id is not None:
             return self._thread_id
         if self._client is None:
@@ -297,8 +304,44 @@ class CodexAppServerSession:
                 )
             self._service_tier_sent = None  # a new thread runs codex's own configured tier
             logger.info("codex app-server thread started: id=%s profile=%s cwd=%s", thread_id[:8], self._permission_profile, self._cwd)
+        if owned_kanban_task():
+            try:
+                self._verify_worker_mcp(thread_id)
+            except Exception:
+                self._client.close()
+                self._client = None
+                raise
         self._thread_id = thread_id
         return thread_id
+
+    def _verify_worker_mcp(self, thread_id: str) -> None:
+        """Do not start a worker turn until Codex has discovered its tools."""
+        from agent.transports.hermes_tools_mcp_server import WORKER_REQUIRED_TOOLS
+
+        assert self._client is not None
+        deadline = time.monotonic() + 15.0
+        while True:
+            cursor = None
+            found = None
+            while True:
+                params = {"threadId": thread_id, "detail": "toolsAndAuthOnly"}
+                if cursor:
+                    params["cursor"] = cursor
+                page = self._client.request("mcpServerStatus/list", params, timeout=10)
+                for server in page.get("data", []):
+                    if server.get("name") == HERMES_TOOLS_MCP_SERVER_NAME:
+                        found = server
+                cursor = page.get("nextCursor")
+                if not cursor:
+                    break
+            if found and found.get("runtimeStatus") == "connected" and not found.get("toolsError"):
+                missing = WORKER_REQUIRED_TOOLS - set(found.get("tools") or {})
+                if not missing:
+                    return
+                raise CodexAppServerError(code=-32000, message=f"worker MCP missing required tools: {sorted(missing)}")
+            if time.monotonic() >= deadline or (found and found.get("runtimeStatus") in {"failed", "disabled", "cancelled"}):
+                raise CodexAppServerError(code=-32000, message="worker MCP unavailable: hermes-tools did not connect")
+            time.sleep(0.2)
 
     def _resume_thread(self, wanted: str, params: dict[str, Any]) -> str:
         """``thread/resume`` for the stored id; the same thread/start params ride along so the resumed thread

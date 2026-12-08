@@ -10,17 +10,17 @@ from pathlib import Path
 
 
 def publication_intent(repo: str, base: str, branch: str, head: str, attempt: bool = False) -> str:
-    """Record an intent or reserve the one PR-create attempt for the current Run.
+    """Record an intent, or publish the exact commit once for the current Run.
 
     This is the App Server equivalent of ``hermes kanban publication-intent``.
     It does not grant publication authority beyond the existing task protocol.
-    A lost or refused reservation is UNKNOWN: stop and ask an operator to reconcile.
+    The attempt performs a bounded push, reserves and creates one Draft PR.
+    Any lost or refused response is UNKNOWN: stop and ask an operator to reconcile.
     This worker interface never provides the operator-only reconcile operation.
     """
     from agent.delegation_context import is_dispatcher_owned_worker_context
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
     from hermes_cli.kanban_db_workspace import _required_git
-    from hermes_cli.kanban_pr_acceptance import publication_ready
     from hermes_cli.kanban_pr_acceptance_store import record_publication_intent
 
     task_id = os.environ.get("HERMES_KANBAN_TASK", "")
@@ -46,15 +46,8 @@ def publication_intent(repo: str, base: str, branch: str, head: str, attempt: bo
             if not record_publication_intent(conn, task_id, **values):
                 return json.dumps({"error": "publication intent refused; stop and ask an operator to reconcile"})
             if attempt:
-                if conn.execute(
-                    "SELECT 1 FROM task_events WHERE task_id=? AND kind='wave2_publication_attempt'",
-                    (task_id,),
-                ).fetchone():
-                    return json.dumps({"error": "reservation already spent; do not create another PR"})
-                if not publication_ready(repo, base, branch, head, assignee=task.assignee):
-                    return json.dumps({"error": "publication UNKNOWN; stop and ask an operator to reconcile"})
-                if not record_publication_intent(conn, task_id, **values, attempt=True):
-                    return json.dumps({"error": "reservation refused or spent; do not create another PR"})
+                from agent.transports.kanban_worker_publish import publish_claimed
+                return json.dumps(publish_claimed(task_id, run_id, lock, repo, base, branch, head))
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         return json.dumps({"error": f"publication UNKNOWN; stop and reconcile: {exc}"})
-    return json.dumps({"status": "ATTEMPT_RESERVED" if attempt else "INTENT_RECORDED", "task_id": task_id})
+    return json.dumps({"status": "INTENT_RECORDED", "task_id": task_id})

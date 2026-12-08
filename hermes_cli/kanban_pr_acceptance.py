@@ -29,7 +29,7 @@ def validate_contract(value: str | None) -> str:
 
 
 def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
-         profile_home: str | None = None):
+         profile_home: str | None = None, child_env: dict[str, str] | None = None):
     command = ["gh", "api", endpoint, "--hostname", "github.com"]
     if query is not None:
         command += ["-f", "query=" + query]
@@ -38,7 +38,7 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", timeout=30,
-                                check=True, env=_gh_env(profile_home))
+                                check=True, env=child_env if child_env is not None else _gh_env(profile_home))
     except subprocess.CalledProcessError as exc:
         # 401/403/404 = the login cannot see this repository (wrong profile identity
         # or missing grant), not a transient API failure. Persist only the status
@@ -199,35 +199,40 @@ def _classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
     return {"success": "success", "failure": "failure", "error": "infra", "pending": "pending"}.get(outcome, "infra")
 
 
-def verify_publication(url: str, intent: dict, *, assignee: str | None) -> bool:
+def verify_publication(url: str, intent: dict, *, assignee: str | None,
+                       child_env: dict[str, str] | None = None) -> bool:
     """Verify the first/revised Draft PR identity before handoff; no writes."""
     match = _PR.fullmatch(url)
     if not match or match[1] != intent.get('repo'):
         return False
     try:
         home = _assignee_profile_home(assignee)
-        pr = _api(f'repos/{match[1]}/pulls/{match[2]}', profile_home=home)
+        kwargs = {} if child_env is None else {'child_env': child_env}
+        pr = _api(f'repos/{match[1]}/pulls/{match[2]}', profile_home=home, **kwargs)
         return bool(pr['state'] == 'open' and pr['draft'] is True
                     and pr['head']['sha'] == intent['head']
                     and pr['head']['ref'] == intent['branch']
                     and pr['head']['repo']['full_name'] == match[1]
-                    and pr['base']['ref'] == intent['base'])
+                    and pr['base']['ref'] == intent['base']
+                    and pr['base']['repo']['full_name'] == match[1])
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, _GateAuthError):
         return False
 
 
-def publication_ready(repo: str, base: str, branch: str, head: str, *, assignee: str | None) -> bool:
+def publication_ready(repo: str, base: str, branch: str, head: str, *, assignee: str | None,
+                      child_env: dict[str, str] | None = None) -> bool:
     """Read the exact pushed ref and all PRs for this head before spending the attempt."""
     if not _REPO.fullmatch(repo):
         return False
     try:
         home = _assignee_profile_home(assignee)
-        ref = _api(f'repos/{repo}/git/ref/heads/{quote(branch, safe="")}', profile_home=home)
+        kwargs = {} if child_env is None else {'child_env': child_env}
+        ref = _api(f'repos/{repo}/git/ref/heads/{quote(branch, safe="")}', profile_home=home, **kwargs)
         if ref['object']['sha'] != head:
             return False
         owner = repo.split('/')[0]
         pages = _api(f'repos/{repo}/pulls?state=all&head={quote(owner + ":" + branch, safe="")}&per_page=100',
-                     paginate=True, profile_home=home)
+                     paginate=True, profile_home=home, **kwargs)
         if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
             return False
         # Any existing PR for this branch, even for a different base or already
@@ -259,7 +264,8 @@ def reconcile_publication(repo: str, base: str, branch: str, head: str, *, assig
         match = _PR.fullmatch(url) if isinstance(url, str) else None
         if (match and match[1] == repo and pr['state'] == 'open' and pr['draft'] is True
                 and pr['head']['sha'] == head and pr['head']['ref'] == branch
-                and pr['head']['repo']['full_name'] == repo and pr['base']['ref'] == base):
+                and pr['head']['repo']['full_name'] == repo and pr['base']['ref'] == base
+                and pr['base']['repo']['full_name'] == repo):
             return url
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, _GateAuthError):
         return None

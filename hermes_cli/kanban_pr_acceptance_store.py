@@ -223,7 +223,8 @@ def publication_recovery_snapshot(conn, task_id, grant):
     return version, run_id, target, attempt[1]['head'], run[0], task[0], intent[0], attempt[0]
 
 
-def record_publication_intent(conn, task_id, *, run_id, claim_lock, repo, base, branch, head, attempt=False):
+def record_publication_intent(conn, task_id, *, run_id, claim_lock, repo, base, branch, head, attempt=False,
+                              _allow_nested=False):
     """Persist a cooperative intent, or spend the one automatic create attempt.
 
     An attempt receipt is not retryable: loss of its response requires remote reconciliation.
@@ -235,7 +236,7 @@ def record_publication_intent(conn, task_id, *, run_id, claim_lock, repo, base, 
     if not (valid_publication_target(target, repo=repo)
             and isinstance(head, str) and re.fullmatch(r'[0-9a-f]{40}', head)):
         return False
-    with write_txn(conn):
+    with write_txn(conn, allow_nested=_allow_nested):
         row = _wave2_run(conn, task_id, run_id)
         task = conn.execute('SELECT completion_contract,branch_name FROM tasks WHERE id=?', (task_id,)).fetchone()
         if not row or row[2] != claim_lock or not task or not wave2_enabled(conn, task_id):

@@ -177,7 +177,7 @@ def test_real_stdio_inventory_keeps_worker_lifecycle_scoped(tmp_path, monkeypatc
     tools = asyncio.run(inventory(owned))
     assert {'kanban_show', 'kanban_heartbeat', 'kanban_comment', 'kanban_request_review',
             'kanban_request_changes', 'kanban_complete', 'kanban_block',
-            'kanban_publication_intent'} <= tools.keys()
+            'kanban_publication_intent', 'kanban_commit'} <= tools.keys()
     assert {'kanban_block', 'kanban_complete', 'kanban_comment', 'kanban_heartbeat'} <= tools.keys()
     assert 'kanban_publication_intent' in tools
     assert all(name.startswith('kanban_') for name in tools)
@@ -189,7 +189,7 @@ def test_real_stdio_inventory_keeps_worker_lifecycle_scoped(tmp_path, monkeypatc
     (tmp_path / 'config.yaml').write_text('toolsets: [kanban]\n')
     interactive = asyncio.run(inventory(env))
     assert 'kanban_show' in interactive
-    assert not {'kanban_heartbeat', 'kanban_request_review', 'kanban_publication_intent'} & interactive.keys()
+    assert not {'kanban_heartbeat', 'kanban_request_review', 'kanban_publication_intent', 'kanban_commit'} & interactive.keys()
 
 
 @pytest.mark.parametrize(('drift', 'text_expiry'), [

@@ -69,7 +69,7 @@ EXPOSED_TOOLS: tuple[str, ...] = (
 
 WORKER_REQUIRED_TOOLS = frozenset({
     "kanban_show", "kanban_heartbeat", "kanban_comment", "kanban_request_review",
-    "kanban_request_changes", "kanban_complete", "kanban_block", "kanban_publication_intent",
+    "kanban_request_changes", "kanban_complete", "kanban_block", "kanban_publication_intent", "kanban_commit",
 })
 _WORKER_KANBAN_TOOLS = frozenset({
     "kanban_show", "kanban_heartbeat", "kanban_comment", "kanban_request_review",
@@ -186,6 +186,9 @@ def _build_server() -> Any:
     from agent.delegation_context import is_dispatcher_owned_worker_context
 
     owned = os.environ.get("HERMES_KANBAN_TASK", "") != "" and is_dispatcher_owned_worker_context()
+    if owned:
+        # Local identity/commit probes must never lazily fetch missing objects.
+        os.environ["GIT_NO_LAZY_FETCH"] = "1"
     if owned and any(not os.environ.get(key) for key in (
         "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_DB",
     )):
@@ -217,12 +220,15 @@ def _build_server() -> Any:
 
     if owned:
         from agent.transports.kanban_publication_mcp import publication_intent
+        from agent.transports.kanban_worker_commit import commit_worktree
 
-        try:
-            mcp.add_tool(publication_intent, name="kanban_publication_intent")
-        except (AttributeError, TypeError):
-            mcp.tool(name="kanban_publication_intent")(publication_intent)
-        exposed.add("kanban_publication_intent")
+        for tool, name in ((publication_intent, "kanban_publication_intent"),
+                           (commit_worktree, "kanban_commit")):
+            try:
+                mcp.add_tool(tool, name=name)
+            except (AttributeError, TypeError):
+                mcp.tool(name=name)(tool)
+            exposed.add(name)
         missing = WORKER_REQUIRED_TOOLS - exposed
         if missing:
             raise RuntimeError(f"worker MCP missing required coordination tools: {sorted(missing)}")

@@ -471,7 +471,7 @@ def test_wave2_publication_cli_requires_remote_read_and_never_retries(monkeypatc
             return [[]]
         pr = {"html_url": "https://github.com/acme/repo/pull/7", "state": "open", "draft": True,
                   "head": {"sha": "a" * 40, "ref": "topic", "repo": {"full_name": "acme/repo"}},
-                  "base": {"ref": "main"}}
+                  "base": {"ref": "main", "repo": {"full_name": "acme/repo"}}}
         return [[pr, pr] if state["ambiguous"] else [pr]]
 
     monkeypatch.setattr(acceptance, "_api", fake_api)
@@ -552,7 +552,7 @@ def test_wave2_publication_cli_requires_remote_read_and_never_retries(monkeypatc
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     gh = bin_dir / 'gh'
-    gh.write_text(f'''#!{sys.executable}\nimport json, sys\nif '/git/ref/' in sys.argv[2]:\n print(json.dumps({{"object": {{"sha": "{'a' * 40}"}}}}))\nelse:\n print(json.dumps([[{{"html_url": "https://github.com/acme/repo/pull/7", "state": "open", "draft": True, "head": {{"sha": "{'a' * 40}", "ref": "topic", "repo": {{"full_name": "acme/repo"}}}}, "base": {{"ref": "main"}}}}]]))\n''')
+    gh.write_text(f'''#!{sys.executable}\nimport json, sys\nif '/git/ref/' in sys.argv[2]:\n print(json.dumps({{"object": {{"sha": "{'a' * 40}"}}}}))\nelse:\n print(json.dumps([[{{"html_url": "https://github.com/acme/repo/pull/7", "state": "open", "draft": True, "head": {{"sha": "{'a' * 40}", "ref": "topic", "repo": {{"full_name": "acme/repo"}}}}, "base": {{"ref": "main", "repo": {{"full_name": "acme/repo"}}}}}}]]))\n''')
     gh.chmod(0o755)
     env = {**os.environ, 'HOME': str(home), 'HERMES_HOME': str(home), 'HERMES_KANBAN_HOME': str(home),
            'PATH': str(bin_dir) + os.pathsep + os.environ['PATH']}

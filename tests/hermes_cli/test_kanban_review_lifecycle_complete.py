@@ -861,7 +861,7 @@ def test_wave2_exact_handoff_and_review_run_gate(conn, monkeypatch):
                 state["flip_claim"] = False
             return [{"total_count": 1, "check_runs": [{"id": 4, "name": "foundation", "head_sha": head, "app": {"id": 7}, "status": "completed", "conclusion": state["conclusion"]}]}]
         if "/pulls/" in endpoint:
-            return {"state": "open", "draft": True, "head": {"sha": head, "ref": "topic", "repo": {"full_name": "acme/repo"}}, "base": {"ref": "main"}}
+            return {"state": "open", "draft": True, "head": {"sha": head, "ref": "topic", "repo": {"full_name": "acme/repo"}}, "base": {"ref": "main", "repo": {"full_name": "acme/repo"}}}
         raise AssertionError(endpoint)
     monkeypatch.setattr(acceptance, "_api", fake_api)
     assert not kb.request_review(conn, task_id, reviewer="builder", expected_run_id=task.current_run_id, expected_claim_lock=task.claim_lock,

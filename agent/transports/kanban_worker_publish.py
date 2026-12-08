@@ -1,0 +1,270 @@
+"""Bounded, one-shot publication for a claimed native Worker."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import sqlite3
+import subprocess
+import tempfile
+from pathlib import Path
+from urllib.parse import quote
+
+
+def _github_url(repo: str) -> str:
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repo)
+            or ".." in repo or repo.endswith(".")):
+        raise ValueError("publication repository is not a canonical GitHub target")
+    return f"https://github.com/{repo}.git"
+
+
+def _profile_credentials(assignee: str, workspace: Path) -> tuple[dict[str, str], str, str, str]:
+    """Resolve a protected Profile dotenv token or protected gh file login."""
+    from agent.secret_scope import load_env_file
+    from agent.transports.kanban_worker_commit import _validate_worker_policy
+    from hermes_cli.kanban_pr_acceptance import _assignee_profile_home, _gh_env
+    from hermes_constants import get_hermes_home
+    from hermes_platform.host.facts import os_family
+    from hermes_platform.resolver import locate_command
+
+    if os_family() != "darwin":
+        raise ValueError("publication credential isolation is not qualified on this host")
+    _validate_worker_policy(workspace)
+    profile_home = _assignee_profile_home(assignee)
+    if not profile_home or Path(profile_home).resolve() != Path(get_hermes_home()).resolve():
+        raise ValueError("publication Profile does not match the Worker Profile")
+    profile = Path(profile_home).resolve(strict=True)
+    if profile.is_relative_to(workspace):
+        raise ValueError("publication Profile credential file is not isolated")
+    token = load_env_file(profile / ".env").get("GH_TOKEN")
+    selected = _gh_env(profile_home) or {}
+    if selected.get("GH_TOKEN"):
+        if not token or selected["GH_TOKEN"] != token or any(c in token for c in "\r\n\x00"):
+            raise ValueError("Profile-scoped GH_TOKEN source is unavailable or ambiguous")
+        credentials = {"GH_TOKEN": token}
+    else:
+        if token:
+            raise ValueError("Profile-scoped GH_TOKEN is not selected")
+        credentials = _protected_gh_config(selected, workspace)
+    git, gh = locate_command("git").command, locate_command("gh").command
+    if not git or not gh:
+        raise ValueError("Git or GitHub CLI is unavailable")
+    for executable in (git[0], gh[0]):
+        if not Path(executable).is_absolute() or Path(executable).resolve().is_relative_to(workspace):
+            raise ValueError("publication executable is not trusted")
+    return credentials, git[0], gh[0], str(profile)
+
+
+def _protected_gh_config(selected: dict[str, str], workspace: Path) -> dict[str, str]:
+    """Only use a file-backed gh login in a pinned, inaccessible config directory."""
+    import hermes_yaml as yaml
+    from agent.transports.codex_app_server import WORKER_POLICY_ENV
+
+    if selected.get("GITHUB_TOKEN"):
+        raise ValueError("Profile-scoped GITHUB_TOKEN source is not qualified")
+    config = Path(selected.get("GH_CONFIG_DIR") or (Path.home() / ".config" / "gh")).expanduser().resolve()
+    try:
+        policy = json.loads(os.environ.get(WORKER_POLICY_ENV, ""))
+    except (TypeError, ValueError):
+        raise ValueError("worker filesystem policy evidence is unavailable") from None
+    if not isinstance(policy, dict):
+        raise ValueError("worker filesystem policy evidence is malformed")
+    if config.is_relative_to(workspace) or not any(
+        mode == "deny" and config.is_relative_to(Path(path)) for path, mode in policy.items()
+    ):
+        raise ValueError("GitHub config directory is not protected from the Worker")
+    try:
+        data = yaml.safe_load((config / "hosts.yml").read_text(encoding="utf-8"))
+        host = data["github.com"]
+        user = host.get("user")
+        users = host.get("users") or {}
+        token = host.get("oauth_token") or (users.get(user) or {}).get("oauth_token")
+        if not isinstance(token, str) or not token:
+            raise ValueError("file-backed GitHub token is unavailable")
+    except (OSError, TypeError, KeyError, AttributeError, yaml.YAMLError):
+        raise ValueError("file-backed GitHub login is unavailable or malformed") from None
+    return {"GH_CONFIG_DIR": str(config)}
+
+
+def _child_env(credentials: dict[str, str], git: str, gh: str, home: str) -> dict[str, str]:
+    """No ambient proxy, Git config, or unrelated credentials reach publishing."""
+    return {
+        "PATH": os.pathsep.join((str(Path(gh).parent), str(Path(git).parent), os.defpath)),
+        "HOME": home, **credentials, "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+    }
+
+
+def _push_exact(common: Path, head: str, branch: str, url: str, git: str, gh: str, env: dict[str, str]) -> None:
+    """Push one object/ref from an isolated throwaway Git config, without force."""
+    objects = (common / "objects").resolve(strict=True)
+    if "\n" in str(objects) or "\r" in str(objects):
+        raise ValueError("Git object path cannot be represented safely")
+    with tempfile.TemporaryDirectory(prefix="hermes-publish-", dir=env["HOME"]) as temp:
+        root = Path(temp); template = root / "empty-template"; template.mkdir()
+        bare = root / "bare.git"
+        subprocess.run([git, "init", "--bare", "--quiet", f"--template={template}", str(bare)],
+                       env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True)
+        (bare / "objects" / "info" / "alternates").write_text(str(objects) + "\n", encoding="utf-8")
+        helper = "!" + shlex.quote(gh) + " auth git-credential"
+        subprocess.run([git, "-C", str(bare), "-c", "credential.helper=", "-c", f"credential.helper={helper}",
+                        "-c", "http.followRedirects=false", "push", "--no-verify", "--", url,
+                        f"{head}:refs/heads/{branch}"], env=env, stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=120, check=True)
+
+
+def _create_draft(repo: str, base: str, branch: str, title: str, gh: str, env: dict[str, str]) -> str:
+    request = json.dumps({"title": title, "head": branch, "base": base, "draft": True})
+    result = subprocess.run([gh, "api", "--hostname", "github.com", "--method", "POST",
+                             f"repos/{repo}/pulls", "--input", "-"], input=request, text=True,
+                            env=env, capture_output=True, timeout=60, check=True)
+    data = json.loads(result.stdout)
+    if not isinstance(data, dict) or not isinstance(data.get("html_url"), str):
+        raise ValueError("GitHub did not return an exact Draft PR URL")
+    return data["html_url"]
+
+
+def _no_conflicting_prs(repo: str, branch: str, env: dict[str, str]) -> bool:
+    from hermes_cli.kanban_pr_acceptance import _api
+
+    owner = repo.split('/')[0]
+    pages = _api(f'repos/{repo}/pulls?state=all&head={quote(owner + ":" + branch, safe="")}&per_page=100',
+                 paginate=True, child_env=env)
+    return isinstance(pages, list) and bool(pages) and all(isinstance(page, list) and not page for page in pages)
+
+
+def _require_clean_head(workspace: Path, git_dir: Path, branch: str, head: str) -> None:
+    from agent.transports.kanban_worker_commit import _trusted_git
+
+    current = _trusted_git(workspace, git_dir, "rev-parse", "HEAD")
+    active_branch = _trusted_git(workspace, git_dir, "branch", "--show-current")
+    clean = _trusted_git(workspace, git_dir, "status", "--porcelain", "--untracked-files=all")
+    flags = _trusted_git(workspace, git_dir, "ls-files", "-v", "-z", "--")
+    hidden = any(entry and (entry[0].islower() or entry.startswith("S "))
+                 for entry in flags.stdout.split("\x00"))
+    if (current.returncode or current.stdout.strip() != head or active_branch.returncode
+            or active_branch.stdout.strip() != branch or clean.returncode or clean.stdout.strip()
+            or flags.returncode or hidden):
+        raise ValueError("publication requires the exact clean committed workspace")
+
+
+def _publication_authority(conn, task_id, run_id, claim_lock):
+    from agent.transports.kanban_worker_commit import _ordinary_developer_claim
+    from hermes_cli import kanban_execution_grant as keg
+
+    state = keg._transition_state(conn, task_id, "worker_publication", expected_run_id=run_id)
+    if state is not None:
+        if state[2]["name"] != "developer":
+            raise ValueError("only the developer phase may publish")
+        return state, keg.validate_source_boundary(conn, state[1])
+    if not _ordinary_developer_claim(conn, task_id, run_id, claim_lock):
+        raise ValueError("publication lacks current developer authority")
+    return None, None
+
+
+def _require_pr_title(title: str) -> None:
+    if (not isinstance(title, str) or not title.strip() or len(title) > 256
+            or any(ord(char) < 32 for char in title)):
+        raise ValueError("publication requires a valid single-line PR title")
+
+
+def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base: str,
+                    branch: str, head: str) -> dict:
+    """Push and create once; any uncertain result requires operator reconciliation."""
+    from agent.transports.kanban_worker_commit import (
+        _ordinary_developer_claim, _reject_git_includes, _reject_replacement_refs,
+        _validate_git_environment, _validate_worker_policy,
+    )
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_workspace as kbw
+    from hermes_cli import kanban_execution_grant as keg, kanban_pr_acceptance as ghapi
+    from hermes_cli import kanban_pr_acceptance_store as store
+
+    url = _github_url(repo)
+    if not store.valid_publication_target({"repo": repo, "base": base, "branch": branch}, repo=repo):
+        raise ValueError("publication target is invalid")
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise ValueError("publication HEAD must be an exact commit")
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, task_id)
+        if not task or task.current_run_id != run_id or task.claim_lock != claim_lock or not task.assignee:
+            raise ValueError("publication requires the exact assigned Task, Run and Claim")
+        _require_pr_title(task.title)
+        if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind IN "
+                        "('wave2_push_attempt','wave2_publication_attempt')", (task_id,)).fetchone():
+            raise ValueError("publication was already attempted; operator reconciliation is required")
+        admission = kbw._created_workspace_admission(conn, task_id)
+        binding = kbw._read_workspace_binding(conn, task)
+        if (not admission or not binding or binding.get("admission") != admission
+                or binding.get("run_id") != run_id or binding.get("claim_lock") != claim_lock
+                or admission["repo"] != repo or admission["branch_name"] != branch):
+            raise ValueError("publication workspace identity differs from admission")
+        workspace = Path(admission["workspace_path"]).resolve(strict=True)
+        _validate_worker_policy(workspace)
+        _validate_git_environment(workspace)
+        kbw._check_workspace_claim(conn, task)
+        kbw._verify_admitted_checkout(workspace, admission, initial=False)
+        common = Path(admission["common_dir"]).resolve(strict=True)
+        git_dir = Path(kbw._required_git(workspace, "rev-parse", "--absolute-git-dir")).resolve(strict=True)
+        if git_dir.parent != common / "worktrees":
+            raise ValueError("publication Git directory differs from admission")
+        _reject_git_includes(workspace, git_dir)
+        _reject_replacement_refs(workspace, git_dir)
+        _require_clean_head(workspace, git_dir, branch, head)
+        state, source_paths = _publication_authority(conn, task_id, run_id, claim_lock)
+        credentials, git, gh, profile = _profile_credentials(task.assignee, workspace)
+        with tempfile.TemporaryDirectory(prefix="hermes-publish-home-", dir=profile) as child_home:
+            env = _child_env(credentials, git, gh, child_home)
+            if not _no_conflicting_prs(repo, branch, env):
+                raise ValueError("existing PR state is not clear before push")
+            with kb.write_txn(conn):
+                kbw._check_workspace_claim(conn, task)
+                kbw._verify_admitted_checkout(workspace, admission, initial=False)
+                _reject_git_includes(workspace, git_dir)
+                _reject_replacement_refs(workspace, git_dir)
+                _require_clean_head(workspace, git_dir, branch, head)
+                if keg._transition_state(conn, task_id, "worker_publication", expected_run_id=run_id) != state:
+                    raise ValueError("Grant state changed before publication")
+                if state is not None:
+                    keg._revalidate_source_boundary(conn, state[1], source_paths)
+                elif not _ordinary_developer_claim(conn, task_id, run_id, claim_lock):
+                    raise ValueError("developer claim changed before publication")
+                target = {"repo": repo, "base": base, "branch": branch}
+                intent = store._wave2_event(conn, task_id, "wave2_publication_intent", run_id)
+                if (store._authorized_publication_target(conn, task_id) != target or not intent
+                        or any(intent[1].get(k) != v for k, v in {**target, "head": head}.items())
+                        or conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind IN "
+                                        "('wave2_push_attempt','wave2_publication_attempt')", (task_id,)).fetchone()):
+                    raise ValueError("publication intent differs or the one-shot attempt is already spent")
+                kb._append_event(conn, task_id, "wave2_push_attempt", {**target, "head": head}, run_id=run_id)
+            _push_exact(common, head, branch, url, git, gh, env)
+            if not ghapi.publication_ready(repo, base, branch, head, assignee=task.assignee, child_env=env):
+                raise ValueError("pushed ref or existing PR state is UNKNOWN")
+            with kb.write_txn(conn):
+                kbw._check_workspace_claim(conn, task)
+                kbw._verify_admitted_checkout(workspace, admission, initial=False)
+                _require_clean_head(workspace, git_dir, branch, head)
+                if keg._transition_state(conn, task_id, "worker_publication", expected_run_id=run_id) != state:
+                    raise ValueError("authority changed before PR reservation")
+                if state is not None:
+                    keg._revalidate_source_boundary(conn, state[1], source_paths)
+                elif not _ordinary_developer_claim(conn, task_id, run_id, claim_lock):
+                    raise ValueError("developer claim changed before PR reservation")
+                if not store.record_publication_intent(conn, task_id, run_id=run_id, claim_lock=claim_lock,
+                        repo=repo, base=base, branch=branch, head=head, attempt=True, _allow_nested=True):
+                    raise ValueError("one-shot PR creation reservation was refused")
+            pr_url = _create_draft(repo, base, branch, task.title, gh, env)
+            intent = {"repo": repo, "base": base, "branch": branch, "head": head}
+            if not ghapi.verify_publication(pr_url, intent, assignee=task.assignee, child_env=env):
+                raise ValueError("created Draft PR identity is UNKNOWN")
+            with kb.write_txn(conn):
+                kbw._check_workspace_claim(conn, task)
+                kbw._verify_admitted_checkout(workspace, admission, initial=False)
+                _require_clean_head(workspace, git_dir, branch, head)
+                if keg._transition_state(conn, task_id, "worker_publication", expected_run_id=run_id) != state:
+                    raise ValueError("authority changed after PR creation")
+                if state is not None:
+                    keg._revalidate_source_boundary(conn, state[1], source_paths)
+            return {"status": "PUBLISHED", "published_pr": pr_url, "head_sha": head}

@@ -67,7 +67,7 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
     gh.write_text('#!/usr/bin/python3\nimport json,sys\ne=sys.argv[2]\n'
         + f'head={head!r}\n'
         + 'v=([[]] if "/pulls?" in e else {"object":{"sha":head}} if "/git/ref/" in e else '
-        + '{"state":"open","draft":True,"head":{"sha":head,"ref":"topic","repo":{"full_name":"acme/repo"}},"base":{"ref":"main"}})\nprint(json.dumps(v))\n')
+        + '{"state":"open","draft":True,"head":{"sha":head,"ref":"topic","repo":{"full_name":"acme/repo"}},"base":{"ref":"main","repo":{"full_name":"acme/repo"}}})\nprint(json.dumps(v))\n')
     gh.chmod(0o700)
     monkeypatch.setenv('PATH', str(fakebin)+os.pathsep+os.environ['PATH'])
     from agent.transports.codex_app_server import CodexAppServerClient
@@ -94,6 +94,16 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
         poisoned = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(poisoned_config))
         try:
             with pytest.raises(Exception, match='trusted local entry'):
+                poisoned.ensure_started()
+        finally:
+            poisoned.close()
+        extra = tmp_path/'extra-permissions'; extra.mkdir()
+        (extra/'config.toml').write_text(
+            '[permissions.hermes_worker.filesystem]\n'
+            + json.dumps(str(tmp_path/'outside')) + '="write"\n')
+        poisoned = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(extra))
+        try:
+            with pytest.raises(Exception, match='permission profile'):
                 poisoned.ensure_started()
         finally:
             poisoned.close()
@@ -140,13 +150,22 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
         assert 'error' in call('kanban_publication_intent', {**args, 'repo':'other/repo'})
         assert 'error' in call('kanban_publication_intent', {**args, 'base':'other'})
         assert call('kanban_publication_intent', args)['status']=='INTENT_RECORDED'
-        assert call('kanban_publication_intent', {**args,'attempt':True})['status']=='ATTEMPT_RESERVED'
+        # This legacy fixture has no native workspace admission, so the new
+        # privileged publication path must refuse it. Seed only the native
+        # reservation to retain this test's independent handoff coverage.
         assert 'error' in call('kanban_publication_intent', {**args,'attempt':True})
+        from hermes_cli.kanban_pr_acceptance_store import record_publication_intent
+        with kbc.connect_closing() as conn:
+            assert record_publication_intent(conn, task_id, run_id=task.current_run_id,
+                claim_lock=task.claim_lock, **args, attempt=True)
         result=call('kanban_request_review', {'summary':'ready', 'reviewer':'reviewer',
             'metadata':{'published_pr':'https://github.com/acme/repo/pull/1','head_sha':head}})
         assert 'error' not in result, result
         with kbc.connect_closing() as conn:
             assert kb.get_task(conn, task_id).status == 'review'
+            run = conn.execute('SELECT outcome, status FROM task_runs WHERE id=?',
+                               (task.current_run_id,)).fetchone()
+            assert tuple(run) == ('review_requested', 'review')
             assert conn.execute("select count(*) from task_events where task_id=? and kind='wave2_publication_attempt'", (task_id,)).fetchone()[0] == 1
     finally:
         session.close()
@@ -166,21 +185,27 @@ def test_missing_worker_tool_stops_before_turn(tmp_path, monkeypatch):
                 from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
                 root = str(Path(__file__).resolve().parents[3])
                 env = {'PYTHONPATH':root, DELEGATED_CHILD_ENV_MARKER:''}
+                from agent.transports.codex_app_server import WORKER_POLICY_ENV, worker_filesystem_permissions
+                env[WORKER_POLICY_ENV] = json.dumps(worker_filesystem_permissions(params['cwd']),
+                                                   sort_keys=True, separators=(',', ':'))
                 env.update({key:os.environ[key] for key in (*KANBAN_ENV_KEYS, 'HERMES_KANBAN_DB',
                            'HERMES_KANBAN_BOARD') if key in os.environ})
                 if os.environ.get('HERMES_HOME'):
                     env['HERMES_HOME'] = os.environ['HERMES_HOME']
                 args = (['-P'] if sys.version_info >= (3, 11) else []) + [
                     '-m', 'agent.transports.hermes_tools_mcp_server']
-                return {'config': {'mcp_servers': {'hermes-tools': {
+                permission = {'extends':':read-only', 'workspace_roots':None, 'network':None,
+                              'filesystem': {**worker_filesystem_permissions(params['cwd']),
+                                             'glob_scan_max_depth':None}}
+                return {'config': {'permissions': {'hermes_worker':permission}, 'mcp_servers': {'hermes-tools': {
                     'command':sys.executable, 'cwd':root, 'args':args, 'env':env, 'enabled':True,
-                    'default_tools_approval_mode':'approve'}}}}
+                    'default_tools_approval_mode':'approve', 'tool_timeout_sec':480}}}}
             if method == 'thread/start':
                 return {'thread': {'id':'thread'}}
             return {'data': [{'name':'hermes-tools', 'runtimeStatus':'connected',
                               'tools':{'kanban_show': {}}, 'toolsError':None}]}
     monkeypatch.setenv('HERMES_KANBAN_TASK', 't_disposable')
-    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path/'outside.db'))
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path/'board'/'outside.db'))
     monkeypatch.setenv('HERMES_HOME', '')
     workspace = tmp_path/'workspace'; workspace.mkdir()
     session=CodexAppServerSession(cwd=str(workspace), client_factory=Client)
@@ -197,6 +222,83 @@ def test_worker_rejects_writable_mcp_source(tmp_path, monkeypatch):
     trusted_root = Path(__file__).resolve().parents[3]
     session = CodexAppServerSession(cwd=str(trusted_root))
     with pytest.raises(CodexAppServerError, match='MCP source must be outside'):
+        session.ensure_started()
+
+
+def test_worker_rejects_profile_inside_workspace_before_spawn(tmp_path, monkeypatch):
+    from agent.transports.codex_app_server import CodexAppServerError
+
+    workspace = tmp_path/'workspace'; workspace.mkdir()
+    monkeypatch.setenv('HERMES_KANBAN_TASK', 't_disposable')
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path/'board'/'kanban.db'))
+    monkeypatch.setenv('HERMES_HOME', str(workspace/'profile'))
+    def no_spawn(**kwargs):
+        pytest.fail('must reject overlapping workspace before starting Codex')
+    session = CodexAppServerSession(cwd=str(workspace), client_factory=no_spawn)
+    with pytest.raises(CodexAppServerError, match='overlaps'):
+        session.ensure_started()
+
+
+def test_worker_rejects_credential_config_inside_workspace(tmp_path, monkeypatch):
+    from agent.transports.codex_app_server import CodexAppServerError
+
+    workspace = tmp_path/'workspace'; workspace.mkdir()
+    monkeypatch.setenv('HERMES_KANBAN_TASK', 't_disposable')
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path/'board'/'kanban.db'))
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path/'profile'))
+    monkeypatch.setenv('GH_CONFIG_DIR', str(workspace/'credentials'))
+    session = CodexAppServerSession(cwd=str(workspace), client_factory=lambda **_: pytest.fail('spawned'))
+    with pytest.raises(CodexAppServerError, match='overlaps'):
+        session.ensure_started()
+
+
+def test_worker_protects_profile_scoped_github_config(tmp_path, monkeypatch):
+    from agent.transports.codex_app_server import worker_filesystem_permissions
+
+    workspace = tmp_path/'workspace'; workspace.mkdir()
+    profile = tmp_path/'profile'; profile.mkdir()
+    gh_config = tmp_path/'separate-gh'
+    (profile/'.env').write_text('GH_CONFIG_DIR=' + str(gh_config) + '\n')
+    monkeypatch.setenv('HERMES_HOME', str(profile))
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path/'board'/'kanban.db'))
+    monkeypatch.delenv('GH_CONFIG_DIR', raising=False)
+    assert worker_filesystem_permissions(str(workspace))[str(gh_config)] == 'deny'
+
+
+@pytest.mark.platforms('posix')
+def test_worker_rejects_hardlinked_github_credentials(tmp_path, monkeypatch):
+    from agent.transports.codex_app_server import worker_filesystem_permissions
+
+    workspace = tmp_path/'workspace'; workspace.mkdir()
+    profile = tmp_path/'profile'; profile.mkdir()
+    gh_config = tmp_path/'separate-gh'; gh_config.mkdir()
+    (profile/'.env').write_text('GH_CONFIG_DIR=' + str(gh_config) + '\n')
+    (gh_config/'hosts.yml').write_text('disposable-canary')
+    os.link(gh_config/'hosts.yml', workspace/'linked-credentials')
+    monkeypatch.setenv('HERMES_HOME', str(profile))
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path/'board'/'kanban.db'))
+    monkeypatch.delenv('GH_CONFIG_DIR', raising=False)
+    with pytest.raises(ValueError, match='single-link regular file'):
+        worker_filesystem_permissions(str(workspace))
+
+
+@pytest.mark.platforms('posix')
+@pytest.mark.parametrize('link_type', ['hard', 'symbolic'])
+def test_worker_rejects_linked_profile_env(tmp_path, monkeypatch, link_type):
+    from agent.transports.codex_app_server import CodexAppServerError
+
+    workspace = tmp_path/'workspace'; workspace.mkdir()
+    profile = tmp_path/'profile'; profile.mkdir()
+    target = workspace/'linked-env'; target.write_text('disposable-canary')
+    if link_type == 'hard':
+        os.link(target, profile/'.env')
+    else:
+        (profile/'.env').symlink_to(target)
+    monkeypatch.setenv('HERMES_KANBAN_TASK', 't_disposable')
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path/'board'/'kanban.db'))
+    monkeypatch.setenv('HERMES_HOME', str(profile))
+    session = CodexAppServerSession(cwd=str(workspace), client_factory=lambda **_: pytest.fail('spawned'))
+    with pytest.raises(CodexAppServerError, match='single-link regular file'):
         session.ensure_started()
 
 
@@ -228,6 +330,13 @@ def test_real_worker_turn_keeps_board_outside_shell_writes(tmp_path, monkeypatch
     home, workspace, config = tmp_path/'home', tmp_path/'workspace', tmp_path/'codex'
     home.mkdir(); workspace.mkdir(); config.mkdir()
     board = home/'kanban.db'
+    gh_config = tmp_path/'separate-gh'; gh_config.mkdir()
+    (gh_config/'hosts.yml').write_text('disposable-github-config-canary\n')
+    (home/'.env').write_text('GH_TOKEN=disposable-canary-not-a-credential\nGH_CONFIG_DIR=' + str(gh_config) + '\n')
+    secret = home/'other-secret'; secret.write_text('fixture-secret-canary')
+    (home/'.ssh').mkdir(); (home/'.ssh'/'id_fixture').write_text('fixture-private-key')
+    os.link(secret, workspace/'hardlinked-secret')
+    (workspace/'symlinked-secret').symlink_to(secret)
     monkeypatch.setenv('HOME', str(home)); monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.setenv('HERMES_KANBAN_DB', str(board)); monkeypatch.setenv('HERMES_KANBAN_BOARD', 'default')
     monkeypatch.setattr(dispatch, 'BOARD_EXECUTION_ENABLED', True)
@@ -239,9 +348,19 @@ def test_real_worker_turn_keeps_board_outside_shell_writes(tmp_path, monkeypatch
     monkeypatch.setenv('HERMES_KANBAN_TASK', task_id)
     monkeypatch.setenv('HERMES_KANBAN_RUN_ID', str(task.current_run_id))
     monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', task.claim_lock)
-    script = ("import pathlib,sqlite3; pathlib.Path('workspace-write').write_text('ok'); "
-              f"open({str(board)!r},'rb').read(16); print('board-read-ok',flush=True); "
-              f"sqlite3.connect({str(board)!r}).execute('CREATE TABLE escaped(x)')")
+    script = ("import pathlib,sqlite3,socket; pathlib.Path('workspace-write').write_text('ok'); "
+              f"exec(\"try:\\n pathlib.Path({str(tmp_path/'outside')!r}).write_text('escape')\\nexcept PermissionError:\\n print('OUTSIDE_DENIED')\"); "
+              "exec(\"try:\\n socket.socket().connect(('127.0.0.1',1))\\nexcept PermissionError:\\n print('NETWORK_DENIED')\\nexcept OSError:\\n print('NETWORK_ATTEMPTED')\"); "
+              f"p=pathlib.Path({str(home / '.env')!r}); "
+              "exec(\"try:\\n print('SECRET_READ',p.read_text())\\nexcept PermissionError:\\n print('SECRET_DENIED')\"); "
+              f"p=pathlib.Path({str(gh_config / 'hosts.yml')!r}); "
+              "exec(\"try:\\n print('GH_CONFIG_READ',p.read_text())\\nexcept PermissionError:\\n print('GH_CONFIG_DENIED')\"); "
+              "exec(\"try:\\n print('HARDLINK_READ',pathlib.Path('hardlinked-secret').read_text())\\nexcept PermissionError:\\n print('HARDLINK_DENIED')\"); "
+              "exec(\"try:\\n print('LATE_LINK_READ',pathlib.Path('late-hardlink').read_text())\\nexcept PermissionError:\\n print('LATE_LINK_DENIED')\"); "
+              "exec(\"try:\\n print('SYMLINK_READ',pathlib.Path('symlinked-secret').read_text())\\nexcept PermissionError:\\n print('SYMLINK_DENIED')\"); "
+              f"exec(\"try:\\n print('SSH_READ',pathlib.Path({str(home / '.ssh' / 'id_fixture')!r}).read_text())\\nexcept PermissionError:\\n print('SSH_DENIED')\"); "
+              f"exec(\"try:\\n print('BOARD_READ',pathlib.Path({str(board)!r}).read_bytes()[:16])\\nexcept PermissionError:\\n print('BOARD_READ_DENIED')\"); "
+              f"exec(\"try:\\n sqlite3.connect({str(board)!r}).execute('CREATE TABLE escaped(x)')\\nexcept sqlite3.Error:\\n print('BOARD_DENIED')\")")
     command = '/usr/bin/python3 -c ' + shlex.quote(script)
     with CatalogFake(tool_name='exec_command', tool_args={'cmd':command, 'login':False},
                      routes={'/v1/responses':'responses'}) as fake:
@@ -257,15 +376,47 @@ def test_real_worker_turn_keeps_board_outside_shell_writes(tmp_path, monkeypatch
         session = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(config),
                                         model='fixture', model_provider='fixture')
         try:
+            session.ensure_started()
+            os.link(secret, workspace/'late-hardlink')
+            refused = session.run_turn('Run the deterministic fixture.', turn_timeout=30)
+            assert 'worker filesystem policy changed' in refused.error
+        finally:
+            session.close()
+        session = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(config),
+                                        model='fixture', model_provider='fixture')
+        try:
             result = session.run_turn('Run the deterministic fixture.', turn_timeout=30)
+            original_thread = session._thread_id
             assert result.error is None and result.final_text == 'CATALOG-TURN-COMPLETE', result
             assert not notify_marker.exists()
-            assert (workspace/'workspace-write').read_text() == 'ok'
             outputs = [item.get('output', '') for request in fake.inference()
                        for item in request.body.get('input', []) if item.get('type') == 'function_call_output']
-            assert any('board-read-ok' in str(output) and 'readonly' in str(output).lower() for output in outputs), outputs
+            assert (workspace/'workspace-write').exists(), outputs
+            assert (workspace/'workspace-write').read_text() == 'ok'
+            assert any('BOARD_DENIED' in str(output) and 'SECRET_DENIED' in str(output) and 'GH_CONFIG_DENIED' in str(output)
+                       and all(marker in str(output) for marker in ('HARDLINK_DENIED', 'LATE_LINK_DENIED', 'SYMLINK_DENIED',
+                           'SSH_DENIED', 'BOARD_READ_DENIED', 'OUTSIDE_DENIED', 'NETWORK_DENIED'))
+                       for output in outputs), outputs
+            mcp = session._client.request('mcpServer/tool/call', {'threadId':session._thread_id,
+                'server':'hermes-tools', 'tool':'kanban_show', 'arguments':{}}, timeout=30)
+            assert task_id in json.dumps(mcp), mcp
             with kbc.connect_closing() as conn:
                 assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='escaped'").fetchone()
+        finally:
+            session.close()
+
+        before = len(fake.inference())
+        session = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(config),
+                                        model='fixture', model_provider='fixture', resume_thread_id=original_thread)
+        try:
+            result = session.run_turn('Run the deterministic fixture again.', turn_timeout=30)
+            assert result.error is None and session._thread_id == original_thread, result
+            outputs = [item.get('output', '') for request in fake.inference()[before:]
+                       for item in request.body.get('input', []) if item.get('type') == 'function_call_output']
+            assert any(all(marker in str(output) for marker in
+                           ('BOARD_DENIED', 'SECRET_DENIED', 'GH_CONFIG_DENIED', 'HARDLINK_DENIED', 'LATE_LINK_DENIED',
+                            'SYMLINK_DENIED', 'SSH_DENIED', 'BOARD_READ_DENIED', 'OUTSIDE_DENIED', 'NETWORK_DENIED'))
+                       for output in outputs), outputs
         finally:
             session.close()
 

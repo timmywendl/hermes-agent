@@ -500,11 +500,14 @@ def _codex_developer_instructions(agent) -> str:
     if owned_kanban_task():
         developer_instructions += (
             "\n\nFor this claimed Kanban worker, use the hermes-tools MCP tools for coordination. "
-            "When the task requires `hermes kanban publication-intent`, use "
-            "`kanban_publication_intent` with the exact repo, base, branch and commit HEAD; "
-            "set attempt=true only immediately before the one PR-create attempt. If a reservation "
-            "fails or its result is unknown, stop and ask the operator to reconcile; never retry "
-            "creation. Reconciliation is operator-only. Do not write the board from shell."
+            "When ready to commit, use `kanban_commit` with the exact changed paths and commit "
+            "identity. For publication, call `kanban_publication_intent` with the exact repo, "
+            "base, branch and committed HEAD, first with attempt=false to record intent and then "
+            "with attempt=true once. The latter pushes that commit and creates and verifies the "
+            "Draft PR; use its returned URL and HEAD with `kanban_request_review`. Do not push "
+            "or create a PR from shell. If a commit or publication result is unknown, stop and "
+            "ask the operator to reconcile; never retry PR creation. Reconciliation is "
+            "operator-only. Do not write the board from shell."
         )
     return developer_instructions
 

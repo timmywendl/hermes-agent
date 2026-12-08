@@ -3198,6 +3198,13 @@ def block_task(
             sql += " AND current_run_id = ?"
             params = (*params, int(expected_run_id))
         if expected_claim_lock is not None:
+            claim = conn.execute("SELECT claim_expires FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            try:
+                expires = _to_epoch(claim[0]) if claim else None
+            except (TypeError, ValueError, OverflowError):
+                expires = None
+            if expires is None or expires <= int(time.time()):
+                return False
             sql += " AND status = 'running' AND claim_lock = ?"
             params = (*params, expected_claim_lock)
         if conn.execute(sql, params).rowcount != 1:

@@ -9,6 +9,7 @@ build helper assembles a server when the SDK is present.
 from __future__ import annotations
 
 import inspect
+import pytest
 
 from agent.transports.hermes_tools_mcp_server import (
     _signature_from_schema,
@@ -189,3 +190,46 @@ def test_real_stdio_inventory_keeps_worker_lifecycle_scoped(tmp_path, monkeypatc
     interactive = asyncio.run(inventory(env))
     assert 'kanban_show' in interactive
     assert not {'kanban_heartbeat', 'kanban_request_review', 'kanban_publication_intent'} & interactive.keys()
+
+
+@pytest.mark.parametrize('text_expiry', [False, True])
+def test_worker_block_refuses_claim_expiring_after_mcp_precheck(tmp_path, monkeypatch, text_expiry):
+    import asyncio
+    import json
+    import time
+    import model_tools
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_dispatch as dispatch
+    from agent.transports.hermes_tools_mcp_server import _build_server
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path/'board.db'))
+    monkeypatch.setenv('HERMES_KANBAN_BOARD', 'default')
+    monkeypatch.setattr(dispatch, 'BOARD_EXECUTION_ENABLED', True)
+    kb.init_db()
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title='disposable', assignee='default')
+        task = kb.claim_task(conn, tid, claimer='expiry-race')
+        assert task
+        before_events = conn.execute('SELECT count(*) FROM task_events WHERE task_id=?', (tid,)).fetchone()[0]
+    monkeypatch.setenv('HERMES_KANBAN_TASK', tid)
+    monkeypatch.setenv('HERMES_KANBAN_RUN_ID', str(task.current_run_id))
+    monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', task.claim_lock)
+    original = model_tools.handle_function_call
+
+    def expire_before_handler(name, args):
+        from datetime import UTC, datetime
+        expired = int(time.time()) - 60
+        value = datetime.fromtimestamp(expired, UTC).isoformat() if text_expiry else expired
+        with kbc.connect_closing() as conn:
+            conn.execute('UPDATE tasks SET claim_expires=? WHERE id=?', (value, tid))
+            conn.commit()
+        return original(name, args)
+
+    monkeypatch.setattr(model_tools, 'handle_function_call', expire_before_handler)
+    server = _build_server()
+    result = asyncio.run(server.call_tool('kanban_block', {'reason':'expiry race'}))
+    assert 'error' in json.loads(result.content[0].text)
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, tid).status == 'running'
+        assert conn.execute('SELECT count(*) FROM task_events WHERE task_id=?', (tid,)).fetchone()[0] == before_events

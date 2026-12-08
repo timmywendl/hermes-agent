@@ -280,3 +280,16 @@ def test_real_worker_turn_keeps_board_outside_shell_writes(tmp_path, monkeypatch
             assert any(task_id in str(output) for output in outputs), outputs
         finally:
             session.close()
+
+        fake.tool_name = 'kanban_comment'
+        fake.tool_args = {'task_id':task_id, 'body':'comment from deterministic turn'}
+        session = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(config),
+                                        model='fixture', model_provider='fixture')
+        try:
+            result = session.run_turn('Comment on the assigned task.', turn_timeout=30)
+            assert result.error is None and result.final_text == 'CATALOG-TURN-COMPLETE', result
+            with kbc.connect_closing() as conn:
+                assert any(comment.body == 'comment from deterministic turn'
+                           for comment in kb.list_comments(conn, task_id))
+        finally:
+            session.close()

@@ -173,7 +173,8 @@ def test_missing_worker_tool_stops_before_turn(tmp_path, monkeypatch):
                 args = (['-P'] if sys.version_info >= (3, 11) else []) + [
                     '-m', 'agent.transports.hermes_tools_mcp_server']
                 return {'config': {'mcp_servers': {'hermes-tools': {
-                    'command':sys.executable, 'cwd':root, 'args':args, 'env':env, 'enabled':True}}}}
+                    'command':sys.executable, 'cwd':root, 'args':args, 'env':env, 'enabled':True,
+                    'default_tools_approval_mode':'approve'}}}}
             if method == 'thread/start':
                 return {'thread': {'id':'thread'}}
             return {'data': [{'name':'hermes-tools', 'runtimeStatus':'connected',
@@ -249,5 +250,33 @@ def test_real_worker_turn_keeps_board_outside_shell_writes(tmp_path, monkeypatch
             assert any('board-read-ok' in str(output) and 'readonly' in str(output).lower() for output in outputs), outputs
             with kbc.connect_closing() as conn:
                 assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='escaped'").fetchone()
+        finally:
+            session.close()
+
+        # A second model-free Codex thread selects a discovered MCP tool itself.
+        from tests.fakes.providers import catalog_fake
+        original_events = catalog_fake._responses_events
+
+        def namespaced_events(provider, text, call_id):
+            events = original_events(provider, text, call_id)
+            for event in events:
+                item = event.get('item') or {}
+                if item.get('type') == 'function_call':
+                    item['namespace'] = 'mcp__hermes_tools'
+            return events
+
+        monkeypatch.setattr(catalog_fake, '_responses_events', namespaced_events)
+        fake.tool_name = 'kanban_show'
+        fake.tool_args = {}
+        before = len(fake.inference())
+        session = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(config),
+                                        model='fixture', model_provider='fixture')
+        try:
+            result = session.run_turn('Read the assigned task.', turn_timeout=30)
+            assert result.error is None and result.final_text == 'CATALOG-TURN-COMPLETE', result
+            requests = fake.inference()[before:]
+            outputs = [item.get('output', '') for request in requests
+                       for item in request.body.get('input', []) if item.get('type') == 'function_call_output']
+            assert any(task_id in str(output) for output in outputs), outputs
         finally:
             session.close()

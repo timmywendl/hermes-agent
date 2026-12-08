@@ -131,6 +131,7 @@ class CodexAppServerClient:
             cmd += [
                 "-c", "notify=[]",
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.enabled=true',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.default_tools_approval_mode="approve"',
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.command={json.dumps(sys.executable)}',
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.args={json.dumps(python_args)}',
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.cwd={json.dumps(trusted_root)}',

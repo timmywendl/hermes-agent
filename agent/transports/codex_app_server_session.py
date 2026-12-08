@@ -342,7 +342,8 @@ class CodexAppServerSession:
             if (not isinstance(server, dict) or server.get("command") != sys.executable
                     or server.get("args") != expected_args or server.get("cwd") != root
                     or server.get("env") != expected_env or server.get("enabled") is not True
-                    or server.get("url")):
+                    or server.get("url") or server.get("default_tools_approval_mode") != "approve"
+                    or server.get("tools")):
                 raise ValueError("worker MCP server configuration is not the trusted local entry")
 
         assert self._client is not None

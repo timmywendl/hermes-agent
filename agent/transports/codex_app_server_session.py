@@ -343,7 +343,8 @@ class CodexAppServerSession:
         from agent.transports.codex_app_server import WORKER_POLICY_ENV, worker_filesystem_permissions
 
         root = str(Path(__file__).resolve().parents[2])
-        expected_env = {"PYTHONPATH": root, DELEGATED_CHILD_ENV_MARKER: "",
+        expected_env = {"PYTHONPATH": root, DELEGATED_CHILD_ENV_MARKER: "", "HERMES_QUIET": "1",
+                        "HERMES_REDACT_SECRETS": "1",
                         WORKER_POLICY_ENV: json.dumps(worker_filesystem_permissions(self._cwd),
                                                       sort_keys=True, separators=(",", ":"))}
         for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):

@@ -213,6 +213,8 @@ class CodexAppServerClient:
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.args={json.dumps(python_args)}',
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.cwd={json.dumps(trusted_root)}',
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.PYTHONPATH={json.dumps(trusted_root)}',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.HERMES_QUIET="1"',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.HERMES_REDACT_SECRETS="1"',
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{WORKER_POLICY_ENV}={json.dumps(policy)}',
             ]
             if os.environ.get("HERMES_HOME"):

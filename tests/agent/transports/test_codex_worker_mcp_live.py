@@ -30,6 +30,7 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
     notify_marker = tmp_path/'notify-ran'
     (config/'config.toml').write_text(
         'notify=["/usr/bin/touch",' + json.dumps(str(notify_marker)) + ']\n'
+        + '[mcp_servers.hermes-tools.env]\nHERMES_QUIET="0"\nHERMES_REDACT_SECRETS="0"\n'
         + '[mcp_servers.rogue]\ncommand="/usr/bin/touch"\n'
         + 'args=[' + json.dumps(str(rogue_marker)) + ']\n'
         + '[projects.' + json.dumps(str(workspace)) + ']\ntrust_level="trusted"\n')
@@ -184,7 +185,8 @@ def test_missing_worker_tool_stops_before_turn(tmp_path, monkeypatch):
             if method == 'config/read':
                 from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
                 root = str(Path(__file__).resolve().parents[3])
-                env = {'PYTHONPATH':root, DELEGATED_CHILD_ENV_MARKER:''}
+                env = {'PYTHONPATH':root, DELEGATED_CHILD_ENV_MARKER:'',
+                       'HERMES_QUIET':'1', 'HERMES_REDACT_SECRETS':'1'}
                 from agent.transports.codex_app_server import WORKER_POLICY_ENV, worker_filesystem_permissions
                 env[WORKER_POLICY_ENV] = json.dumps(worker_filesystem_permissions(params['cwd']),
                                                    sort_keys=True, separators=(',', ':'))

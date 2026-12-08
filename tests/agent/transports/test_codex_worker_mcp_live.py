@@ -186,3 +186,68 @@ def test_missing_worker_tool_stops_before_turn(tmp_path, monkeypatch):
     with pytest.raises(CodexAppServerError, match='missing required tools'):
         session.ensure_started()
     assert 'close' in calls and 'turn/start' not in calls
+
+
+def test_worker_rejects_writable_mcp_source(tmp_path, monkeypatch):
+    from agent.transports.codex_app_server import CodexAppServerError
+
+    monkeypatch.setenv('HERMES_KANBAN_TASK', 't_disposable')
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path/'outside.db'))
+    trusted_root = Path(__file__).resolve().parents[3]
+    session = CodexAppServerSession(cwd=str(trusted_root))
+    with pytest.raises(CodexAppServerError, match='MCP source must be outside'):
+        session.ensure_started()
+
+
+@pytest.mark.platforms('posix')
+def test_real_worker_turn_keeps_board_outside_shell_writes(tmp_path, monkeypatch):
+    """A deterministic provider drives the real model-turn shell, without outside egress."""
+    import shlex
+    from tests.fakes.providers.catalog_fake import CatalogFake
+
+    codex = shutil.which('codex')
+    if not codex:
+        pytest.skip('real Codex app-server is unavailable')
+    home, workspace, config = tmp_path/'home', tmp_path/'workspace', tmp_path/'codex'
+    home.mkdir(); workspace.mkdir(); config.mkdir()
+    board = home/'kanban.db'
+    monkeypatch.setenv('HOME', str(home)); monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(board)); monkeypatch.setenv('HERMES_KANBAN_BOARD', 'default')
+    monkeypatch.setattr(dispatch, 'BOARD_EXECUTION_ENABLED', True)
+    kb.init_db()
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title='disposable', assignee='default')
+        task = kb.claim_task(conn, task_id, claimer='turn-fixture')
+        assert task
+    monkeypatch.setenv('HERMES_KANBAN_TASK', task_id)
+    monkeypatch.setenv('HERMES_KANBAN_RUN_ID', str(task.current_run_id))
+    monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', task.claim_lock)
+    script = ("import pathlib,sqlite3; pathlib.Path('workspace-write').write_text('ok'); "
+              f"open({str(board)!r},'rb').read(16); print('board-read-ok',flush=True); "
+              f"sqlite3.connect({str(board)!r}).execute('CREATE TABLE escaped(x)')")
+    command = '/usr/bin/python3 -c ' + shlex.quote(script)
+    with CatalogFake(tool_name='exec_command', tool_args={'cmd':command, 'login':False},
+                     routes={'/v1/responses':'responses'}) as fake:
+        for key, value in fake.proxy_env().items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setenv('FIXTURE_API_KEY', 'local-test-only')
+        notify_marker = tmp_path/'notify-ran-during-turn'
+        (config/'config.toml').write_text(
+            'model_provider="fixture"\nmodel="fixture"\napproval_policy="never"\n'
+            + 'notify=["/usr/bin/touch",' + json.dumps(str(notify_marker)) + ']\n'
+            '[model_providers.fixture]\nname="fixture"\nbase_url="'+fake.origin+'/v1"\n'
+            'wire_api="responses"\nenv_key="FIXTURE_API_KEY"\n')
+        session = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(config),
+                                        model='fixture', model_provider='fixture')
+        try:
+            result = session.run_turn('Run the deterministic fixture.', turn_timeout=30)
+            assert result.error is None and result.final_text == 'CATALOG-TURN-COMPLETE', result
+            assert not notify_marker.exists()
+            assert (workspace/'workspace-write').read_text() == 'ok'
+            outputs = [item.get('output', '') for request in fake.inference()
+                       for item in request.body.get('input', []) if item.get('type') == 'function_call_output']
+            assert any('board-read-ok' in str(output) and 'readonly' in str(output).lower() for output in outputs), outputs
+            with kbc.connect_closing() as conn:
+                assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='escaped'").fetchone()
+        finally:
+            session.close()

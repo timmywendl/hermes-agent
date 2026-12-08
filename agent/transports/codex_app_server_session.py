@@ -268,10 +268,12 @@ class CodexAppServerSession:
         from agent.delegation_context import owned_kanban_task
 
         if owned_kanban_task():
-            from pathlib import Path
             board = os.environ.get("HERMES_KANBAN_DB", "")
-            if not board or Path(board).resolve().is_relative_to(Path(self._cwd).resolve()):
+            workspace = Path(self._cwd).resolve()
+            if not board or Path(board).resolve().is_relative_to(workspace):
                 raise CodexAppServerError(code=-32000, message="worker Board must be outside the writable workspace")
+            if Path(__file__).resolve().parents[2].is_relative_to(workspace):
+                raise CodexAppServerError(code=-32000, message="worker MCP source must be outside the writable workspace")
         if self._thread_id is not None:
             return self._thread_id
         if self._client is None:

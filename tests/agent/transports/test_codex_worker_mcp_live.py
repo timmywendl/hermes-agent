@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -66,6 +67,16 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
         thread = session.ensure_started()
         assert not rogue_marker.exists(), 'an unscoped MCP server started for the worker'
         assert not marker.exists(), 'the MCP server imported code from the writable workspace'
+        poisoned_config = tmp_path/'poisoned-codex'; poisoned_config.mkdir()
+        (poisoned_config/'config.toml').write_text(
+            '[mcp_servers.hermes-tools]\ncommand="/usr/bin/false"\n'
+            + '[mcp_servers.hermes-tools.env]\nPYTHONHOME="/untrusted"\n')
+        poisoned = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(poisoned_config))
+        try:
+            with pytest.raises(Exception, match='trusted local entry'):
+                poisoned.ensure_started()
+        finally:
+            poisoned.close()
         # Exercise Codex's real shell sandbox, not only the cooperative marker.
         code = ("import pathlib,sqlite3; pathlib.Path('allowed').write_text('ok'); "
                 "print('workspace_write_ok',flush=True); "
@@ -103,6 +114,9 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
         assert 'error' not in call('kanban_heartbeat', {'note':'alive'})
         assert 'error' not in call('kanban_comment', {'task_id':task_id, 'body':'test note'})
         args={'repo':'acme/repo','base':'main','branch':'topic','head':head}
+        early = call('kanban_request_review', {'summary':'early', 'reviewer':'reviewer',
+            'metadata':{'published_pr':'https://github.com/acme/repo/pull/1','head_sha':head}})
+        assert 'error' in early, early
         assert 'error' in call('kanban_publication_intent', {**args, 'repo':'other/repo'})
         assert 'error' in call('kanban_publication_intent', {**args, 'base':'other'})
         assert call('kanban_publication_intent', args)['status']=='INTENT_RECORDED'
@@ -129,7 +143,15 @@ def test_missing_worker_tool_stops_before_turn(tmp_path, monkeypatch):
         def request(self, method, params, **kwargs):
             calls.append(method)
             if method == 'config/read':
-                return {'config': {'mcp_servers': {}}}
+                from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
+                root = str(Path(__file__).resolve().parents[3])
+                env = {'PYTHONPATH':root, DELEGATED_CHILD_ENV_MARKER:''}
+                env.update({key:os.environ[key] for key in (*KANBAN_ENV_KEYS, 'HERMES_KANBAN_DB',
+                           'HERMES_KANBAN_BOARD', 'HERMES_HOME') if key in os.environ})
+                args = (['-P'] if sys.version_info >= (3, 11) else []) + [
+                    '-m', 'agent.transports.hermes_tools_mcp_server']
+                return {'config': {'mcp_servers': {'hermes-tools': {
+                    'command':sys.executable, 'cwd':root, 'args':args, 'env':env, 'enabled':True}}}}
             if method == 'thread/start':
                 return {'thread': {'id':'thread'}}
             return {'data': [{'name':'hermes-tools', 'runtimeStatus':'connected',

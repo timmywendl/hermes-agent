@@ -13,9 +13,11 @@ import contextlib
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.codex_responses_adapter import _format_responses_error
@@ -319,12 +321,32 @@ class CodexAppServerSession:
 
     def _isolate_worker_mcp_config(self) -> None:
         """Disable configured third-party MCP servers before creating the worker thread."""
+        from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
+
+        root = str(Path(__file__).resolve().parents[2])
+        expected_env = {"PYTHONPATH": root, DELEGATED_CHILD_ENV_MARKER: ""}
+        for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_HOME"):
+            if key in os.environ:
+                expected_env[key] = os.environ[key]
+        expected_args = (["-P"] if sys.version_info >= (3, 11) else []) + [
+            "-m", "agent.transports.hermes_tools_mcp_server",
+        ]
+
+        def validate_server(servers):
+            server = servers.get(HERMES_TOOLS_MCP_SERVER_NAME)
+            if (not isinstance(server, dict) or server.get("command") != sys.executable
+                    or server.get("args") != expected_args or server.get("cwd") != root
+                    or server.get("env") != expected_env or server.get("enabled") is not True
+                    or server.get("url")):
+                raise ValueError("worker MCP server configuration is not the trusted local entry")
+
         assert self._client is not None
         try:
             response = self._client.request("config/read", {"cwd": self._cwd, "includeLayers": False}, timeout=10)
             servers = response["config"]["mcp_servers"]
             if not isinstance(servers, dict):
                 raise ValueError("invalid MCP configuration")
+            validate_server(servers)
             others = [name for name, config in servers.items()
                       if name != HERMES_TOOLS_MCP_SERVER_NAME and config.get("enabled", True)]
             if not others:
@@ -337,6 +359,8 @@ class CodexAppServerSession:
             self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
             effective = self._client.request("config/read", {"cwd": self._cwd, "includeLayers": False}, timeout=10)
             entries = effective["config"]["mcp_servers"]
+            if isinstance(entries, dict):
+                validate_server(entries)
             if not isinstance(entries, dict) or any(
                 name != HERMES_TOOLS_MCP_SERVER_NAME and config.get("enabled", True)
                 for name, config in entries.items()

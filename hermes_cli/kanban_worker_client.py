@@ -29,7 +29,20 @@ async def run(params, board_db):
     deadline = time.monotonic() + OWNER_WAIT_S
     while True:
         try:
-            async with connect_gateway() as client:
+            from hermes_cli.gateway_runtime import discover_gateway_endpoint
+            from hermes_constants import get_hermes_home
+            observed = await asyncio.to_thread(discover_gateway_endpoint, get_hermes_home().resolve())
+            endpoint = observed.endpoint
+            if endpoint is not None and "no-cron-v1" in endpoint.capabilities:
+                from hermes_cli.kanban_gateway_client import connect_kanban_owner
+                transport = connect_kanban_owner(params, board_db)
+            elif params.get("execution_grant") is not None:
+                if observed.state != "ready" or endpoint is None:
+                    raise GatewayClientError("Grant-backed Kanban requires an existing local Owner")
+                transport = connect_gateway(endpoint=endpoint)
+            else:
+                transport = connect_gateway()
+            async with transport as client:
                 return await _submit_claim(client, params, board_db)
         except GatewayUnavailableError as exc:
             if exc.state not in _TRANSIENT_OWNER_STATES or time.monotonic() >= deadline:

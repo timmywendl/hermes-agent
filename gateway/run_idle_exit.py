@@ -109,16 +109,20 @@ def _cron_busy(homes) -> str | None:
     return None
 
 
-def _kanban_busy() -> str | None:
+def _kanban_busy(*, no_cron: bool = False) -> str | None:
     from hermes_cli import kanban_db
-    marks = ",".join("?" * len(_KANBAN_DUE_STATUSES))
+    # A No-Cron owner never runs the ordinary board dispatcher: queued review,
+    # ready and scheduled cards cannot keep it awake. A claimed run still must
+    # protect the gap between dispatcher spawn and durable owner admission.
+    statuses = ("running",) if no_cron else _KANBAN_DUE_STATUSES
+    marks = ",".join("?" * len(statuses))
     for meta in kanban_db.list_boards(include_archived=False):
         path = kanban_db.kanban_db_path(board=meta.get("slug"))
         if not path.exists():
             continue
         with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)) as conn:
             if conn.execute(f"SELECT 1 FROM tasks WHERE status IN ({marks}) LIMIT 1",
-                            _KANBAN_DUE_STATUSES).fetchone():
+                            statuses).fetchone():
                 return f"kanban work on board {meta.get('slug')}"
     return None
 
@@ -169,8 +173,9 @@ def busy_reason(runner, *, window: float) -> str | None:
         if runner._scale_to_zero_has_live_background_work():
             return "background work in flight"
         homes = _served_homes(runner)
+        no_cron = getattr(runner, "_no_cron", False) is True
         return (_messaging_busy(runner) or _ledger_busy(runner)
-                or (None if getattr(runner, "_no_cron", False) is True else _cron_busy(homes)) or _kanban_busy()
+                or (None if no_cron else _cron_busy(homes)) or _kanban_busy(no_cron=no_cron)
                 or _store_gates_busy(homes))
     except Exception as exc:
         logger.debug("idle-exit probe failed; staying up", exc_info=True)

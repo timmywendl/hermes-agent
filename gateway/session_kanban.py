@@ -507,7 +507,7 @@ async def run_task(connection, params):
         # submitting again would run the normal live-claim guard after the Run
         # is terminal and, more importantly, is unnecessary new work.
         receipt = _committed_admission_receipt(authority, committed, payload)
-    if wave2:
+    if wave2 or params.get('execution_grant') is not None:
         def bind_admission():
             with connect_closing(Path(context['db'])) as conn:
                 _bind_owner_admission(conn, params, ref.session_id, request_id, receipt.admission_id)

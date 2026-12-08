@@ -313,12 +313,17 @@ class GatewayRuntimeAPI:
             try:
                 grant = self.runner.session_ticket_store.redeem(ticket, profile_id=None, purpose='worker-adoption')
             except PermissionError:
-                # Browser/OAuth tickets have a separate issuer.
-                if draining_socket or no_cron_socket:
-                    await ws.close(code=1013 if draining_socket else 4403)
-                    return
-                return await self.app(scope, receive, send)
-        allow_draining = not operator
+                try:
+                    if not no_cron_socket:
+                        raise PermissionError('Kanban ticket requires No-Cron')
+                    grant = self.runner.session_ticket_store.redeem(ticket, profile_id=None, purpose='kanban-worker')
+                except PermissionError:
+                    # Browser/OAuth tickets have a separate issuer.
+                    if draining_socket or no_cron_socket:
+                        await ws.close(code=1013 if draining_socket else 4403)
+                        return
+                    return await self.app(scope, receive, send)
+        allow_draining = grant['purpose'] == 'worker-adoption'
         if (descriptor['state'] != 'ready' or self.runner._draining) and not allow_draining:
             await ws.close(code=1013)
             return
@@ -337,5 +342,7 @@ class GatewayRuntimeAPI:
                                               'profile_id': grant['profile_id'],
                                               'instance_id': grant['instance_id'],
                                               'capabilities': grant['capabilities'], 'native_bootstrap': True,
+                                              **({'kanban_claim': grant['kanban_claim']}
+                                                 if 'kanban_claim' in grant else {}),
                                               'profile_scope': grant.get('scope', 'profile')},
                             subprotocol=CANONICAL_GATEWAY_PROTOCOL, operator=operator)

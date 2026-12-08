@@ -501,7 +501,9 @@ def _codex_developer_instructions(agent) -> str:
         developer_instructions += (
             "\n\nFor this claimed Kanban worker, use the hermes-tools MCP tools for coordination. "
             "When ready to commit, use `kanban_commit` with the exact changed paths and commit "
-            "identity. For publication, call `kanban_publication_intent` with the exact repo, "
+            "identity. Check the returned workspace status before publication: remove only temporary "
+            "artifacts you created, preserve pre-existing or uncertain files, and stop if the "
+            "workspace cannot be made clean. For publication, call `kanban_publication_intent` with the exact repo, "
             "base, branch and committed HEAD, first with attempt=false to record intent and then "
             "with attempt=true once. The latter pushes that commit and creates and verifies the "
             "Draft PR; use its returned URL and HEAD with `kanban_request_review`. Do not push "

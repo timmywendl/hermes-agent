@@ -70,12 +70,23 @@ def test_commits_exact_paths_in_real_linked_worktree(claimed_worktree):
     (workspace/'file.txt').write_text('candidate\n')
     result = call(['file.txt'])
     assert result['status'] == 'COMMITTED'
+    assert result['workspace_clean'] is True and result['remaining_changes'] == ''
     assert result['head'] == git(workspace, 'rev-parse', 'HEAD') != before
     assert git(workspace, 'show', 'HEAD:file.txt') == 'candidate'
     with kbc.connect_closing() as conn:
         events = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='worker_local_commit'",
                               (task.id,)).fetchall()
         assert len(events) == 1 and json.loads(events[0][0])['head'] == result['head']
+
+
+def test_commit_reports_uncommitted_workspace_artifacts(claimed_worktree):
+    workspace, _ = claimed_worktree
+    (workspace/'file.txt').write_text('candidate\n')
+    (workspace/'generated-cache').write_text('temporary\n')
+    result = call(['file.txt'])
+    assert result['status'] == 'COMMITTED'
+    assert result['workspace_clean'] is False
+    assert 'generated-cache' in result['remaining_changes']
 
 
 @pytest.mark.parametrize('paths', [['../outside'], ['.git/config'], [':(glob)**'], ['file.txt', 'file.txt']])

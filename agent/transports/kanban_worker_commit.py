@@ -95,6 +95,8 @@ def commit_worktree(paths: list[str], message: str, author_name: str, author_ema
     The tool writes the existing admitted Git worktree, not a second Board or
     an external repository. It does not push or create a pull request. A lost
     reply is UNKNOWN: inspect the existing commit before taking further action.
+    The result reports whether tracked or untracked changes remain after commit;
+    preserve pre-existing files and remove only temporary artifacts you created.
     """
     from agent.delegation_context import is_dispatcher_owned_worker_context
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
@@ -197,10 +199,15 @@ def _commit_locked(conn, task, admission, paths, message, author_name, author_em
         if result.returncode != 0:
             raise ValueError("Git commit failed")
         head = checked("rev-parse", "HEAD")
+        status = _trusted_git(workspace, git_dir, "status", "--porcelain", "--untracked-files=all")
+        if status.returncode != 0:
+            raise ValueError("workspace status is unavailable after commit")
         kbw._check_workspace_claim(conn, task)
         kbw._verify_admitted_checkout(workspace, admission, initial=False)
         if state is not None:
             keg._revalidate_source_boundary(conn, state[1], source_paths)
         kb._append_event(conn, task.id, "worker_local_commit", {"head": head, "paths": paths},
                          run_id=task.current_run_id)
-    return json.dumps({"status": "COMMITTED", "head": head, "branch": admission["branch_name"]})
+    return json.dumps({"status": "COMMITTED", "head": head, "branch": admission["branch_name"],
+                       "workspace_clean": not bool(status.stdout.strip()),
+                       "remaining_changes": status.stdout[:4096]})

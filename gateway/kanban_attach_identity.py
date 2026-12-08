@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import closing
+import json
+import os
 from pathlib import Path
 import socket
 import sqlite3
@@ -60,3 +62,66 @@ def validate_submitter(params: dict, *, peer_pid: int, profile_home: str) -> Non
                 raise ValueError("submitter identity mismatch")
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, grants.TaskExecutionGrantError) as exc:
         raise PermissionError("invalid Kanban attachment") from exc
+
+
+def validate_recovery(claim: dict, *, profile_home: str, subject: str,
+                      instance_id: str, authority_epoch: int) -> None:
+    """Authorize one recovery against both the Board and this live Owner's ledger."""
+    import psutil
+    from hermes_cli import kanban_db as kb, kanban_execution_grant as grants
+    from hermes_cli.profiles import resolve_profile_env
+
+    keys = {"board", "task_id", "run_id", "db", "execution_grant", "session_id", "admission_id"}
+    if (not isinstance(claim, dict) or set(claim) != keys
+            or any(not isinstance(claim[k], str) or not claim[k]
+                   for k in ("board", "task_id", "db", "session_id", "admission_id"))
+            or type(claim["run_id"]) is not int or claim["run_id"] <= 0
+            or not isinstance(subject, str) or not subject):
+        raise PermissionError("invalid Kanban recovery")
+    try:
+        path, home = Path(claim["db"]), Path(profile_home).resolve(strict=True)
+        slug = kb._require_slug(claim["board"])
+        if (slug != claim["board"] or not path.is_absolute() or path.resolve(strict=True) != path
+                or kb.kanban_db_path(board=slug).resolve(strict=True) != path):
+            raise ValueError("Board identity mismatch")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as board:
+            board.row_factory = sqlite3.Row
+            receipt = grants.run_receipt_for_task(board, claim["task_id"], claim["run_id"])
+            if (receipt is None or json.dumps(receipt, sort_keys=True) !=
+                    json.dumps(claim["execution_grant"], sort_keys=True)):
+                raise ValueError("Grant receipt mismatch")
+            _, phase = grants.validate_run_receipt(board, receipt, require_current=False)
+            if Path(resolve_profile_env(phase["assignee"])).resolve(strict=True) != home:
+                raise ValueError("Profile mismatch")
+            latest = board.execute('SELECT max(id) FROM task_runs WHERE task_id=?', (claim['task_id'],)).fetchone()[0]
+            if latest != claim['run_id']:
+                raise ValueError("stale Run")
+            rows = board.execute("SELECT kind,payload FROM task_events WHERE task_id=? AND run_id=? "
+                                 "AND kind IN ('owner_admitted','owner_admission_bound') ORDER BY id",
+                                 (claim["task_id"], claim["run_id"])).fetchall()
+            if len(rows) != 2 or [r["kind"] for r in rows] != ['owner_admitted', 'owner_admission_bound']:
+                raise ValueError("Owner markers missing or ambiguous")
+            marker, binding = (json.loads(r["payload"]) for r in rows)
+        identity = [slug, claim["task_id"], claim["run_id"], receipt["grant_id"],
+                    receipt["digest"], receipt["phase_index"]]
+        request_id = 'kanban:' + json.dumps(identity, separators=(',', ':'))
+        if (marker.get('request_id') != request_id or binding.get('request_id') != request_id
+                or marker.get('session_id') != claim['session_id']
+                or binding.get('session_id') != claim['session_id']
+                or binding.get('admission_id') != claim['admission_id']
+                or type(marker.get('pid')) is not int or marker['pid'] != os.getpid()
+                or marker.get('birth') != psutil.Process().create_time()
+                or marker.get('instance_id') != instance_id
+                or type(marker.get('authority_epoch')) is not int
+                or marker['authority_epoch'] != authority_epoch
+                or not isinstance(marker.get('db'), str) or not Path(marker['db']).is_absolute()
+                or Path(marker['db']).resolve(strict=True) != (home / 'state.db').resolve(strict=True)):
+            raise ValueError("Owner identity mismatch")
+        with closing(sqlite3.connect((home / 'state.db').as_uri() + '?mode=ro', uri=True)) as owner:
+            row = owner.execute('SELECT target_session_id,request_id,principal_id FROM session_admissions '
+                                'WHERE admission_id=?', (claim['admission_id'],)).fetchone()
+        if row != (claim['session_id'], request_id, subject):
+            raise ValueError("Admission identity mismatch")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error,
+            psutil.Error, grants.TaskExecutionGrantError) as exc:
+        raise PermissionError("invalid Kanban recovery") from exc

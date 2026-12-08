@@ -210,7 +210,7 @@ class AuthorityConnection:
             # A viewer answering one of the owner's server→client requests (the sudo prompt): a
             # response gets no reply (JSON-RPC), and only a viewer entitled to respond on that
             # session settles it.
-            if 'kanban_claim' not in self._identity:
+            if 'kanban_claim' not in self._identity and 'kanban_recovery' not in self._identity:
                 self._resolve_response(request)
             return None
         rid = request.get('id')
@@ -221,6 +221,23 @@ class AuthorityConnection:
             return {'jsonrpc': '2.0', 'id': rid, 'error': {
                 'code': 4001, 'message': 'invalid_params', 'data': {'reason': 'invalid_params'}}}
         claim = self._identity.get('kanban_claim')
+        recovery = self._identity.get('kanban_recovery')
+        if recovery is not None:
+            expected = {'session_id': recovery['session_id'], 'admission_id': recovery['admission_id'],
+                        'include_worker_finish': True}
+            if (method != 'prompt.receipt' or params != expected or params.get('include_worker_finish') is not True
+                    or getattr(self, '_kanban_recovery_used', False)):
+                return {'jsonrpc': '2.0', 'id': rid, 'error': {
+                    'code': 4001, 'message': 'permission_denied', 'data': {'reason': 'permission_denied'}}}
+            self._kanban_recovery_used = True
+            try:
+                from gateway.kanban_attach_identity import validate_recovery
+                await asyncio.to_thread(validate_recovery, recovery, profile_home=self.authority.profile_id,
+                                        subject=self.actor.subject, instance_id=self.authority.instance_id,
+                                        authority_epoch=self.authority.epoch)
+            except PermissionError:
+                return {'jsonrpc': '2.0', 'id': rid, 'error': {
+                    'code': 4001, 'message': 'permission_denied', 'data': {'reason': 'permission_denied'}}}
         if claim is not None:
             expected_receipt = getattr(self, '_kanban_ticket_receipt', None)
             permitted = ((method == 'kanban.run' and params == claim and expected_receipt is None)

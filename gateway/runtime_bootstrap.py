@@ -15,6 +15,7 @@ _PURPOSE_CAPABILITIES = {
     'exposure': frozenset({'transport:delegate'}),
     'worker-adoption': frozenset({'worker:adopt'}),
     'kanban-worker': frozenset({'session:create', 'session:read', 'session:submit'}),
+    'kanban-recovery': frozenset({'session:submit'}),
 }
 # A grant's profile reach: its own home, or (interactive only) every served sibling.
 _SCOPES = frozenset({'profile', 'host'})
@@ -37,7 +38,7 @@ class TicketStore:
         serves (the Desktop's one shared socket); the default binds exactly ``profile_id``."""
         if (profile_id not in self.profile_ids or purpose not in _PURPOSE_CAPABILITIES or not subject
                 or scope not in _SCOPES or (scope == 'host' and purpose != 'interactive')
-                or (purpose == 'kanban-worker') != isinstance(kanban_claim, dict)):
+                or (purpose in {'kanban-worker', 'kanban-recovery'}) != isinstance(kanban_claim, dict)):
             raise PermissionError('bootstrap binding rejected')
         with self._lock:
             now = time.monotonic()

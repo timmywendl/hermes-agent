@@ -174,6 +174,9 @@ def test_real_stdio_inventory_keeps_worker_lifecycle_scoped(tmp_path, monkeypatc
                    'HERMES_KANBAN_CLAIM_LOCK': task.claim_lock,
                    'HERMES_KANBAN_DB': str(board)}
     tools = asyncio.run(inventory(owned))
+    assert {'kanban_show', 'kanban_heartbeat', 'kanban_comment', 'kanban_request_review',
+            'kanban_request_changes', 'kanban_complete', 'kanban_block',
+            'kanban_publication_intent'} <= tools.keys()
     assert {'kanban_block', 'kanban_complete', 'kanban_comment', 'kanban_heartbeat'} <= tools.keys()
     assert 'kanban_publication_intent' in tools
     assert all(name.startswith('kanban_') for name in tools)

@@ -69,7 +69,7 @@ EXPOSED_TOOLS: tuple[str, ...] = (
 
 WORKER_REQUIRED_TOOLS = frozenset({
     "kanban_show", "kanban_heartbeat", "kanban_comment", "kanban_request_review",
-    "kanban_publication_intent",
+    "kanban_request_changes", "kanban_complete", "kanban_block", "kanban_publication_intent",
 })
 _WORKER_KANBAN_TOOLS = frozenset({
     "kanban_show", "kanban_heartbeat", "kanban_comment", "kanban_request_review",

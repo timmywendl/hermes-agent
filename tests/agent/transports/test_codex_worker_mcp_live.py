@@ -200,6 +200,22 @@ def test_worker_rejects_writable_mcp_source(tmp_path, monkeypatch):
         session.ensure_started()
 
 
+@pytest.mark.parametrize('missing', ['kanban_complete', 'kanban_block', 'kanban_request_changes'])
+def test_worker_rejects_missing_lifecycle_tool(tmp_path, missing):
+    from agent.transports.codex_app_server import CodexAppServerError
+    from agent.transports.hermes_tools_mcp_server import WORKER_REQUIRED_TOOLS
+
+    class Client:
+        def request(self, method, params, **kwargs):
+            return {'data':[{'name':'hermes-tools', 'runtimeStatus':'connected',
+                             'tools':{name:{} for name in WORKER_REQUIRED_TOOLS - {missing}}}]}
+
+    session = CodexAppServerSession(cwd=str(tmp_path))
+    session._client = Client()
+    with pytest.raises(CodexAppServerError, match=missing):
+        session._verify_worker_mcp('thread')
+
+
 @pytest.mark.platforms('posix')
 def test_real_worker_turn_keeps_board_outside_shell_writes(tmp_path, monkeypatch):
     """A deterministic provider drives the real model-turn shell, without outside egress."""

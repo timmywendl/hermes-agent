@@ -500,6 +500,9 @@ def _codex_developer_instructions(agent) -> str:
     if owned_kanban_task():
         developer_instructions += (
             "\n\nFor this claimed Kanban worker, use the hermes-tools MCP tools for coordination. "
+            "The shell may not be able to read a linked worktree's shared Git metadata; do not "
+            "rely on shell Git commands or request elevated access. Edit and test the workspace "
+            "directly, and use the Hermes commit tool for Git operations. "
             "When ready to commit, use `kanban_commit` with the exact changed paths and commit "
             "identity. Check the returned workspace status before publication: remove only temporary "
             "artifacts you created, preserve pre-existing or uncertain files, and stop if the "

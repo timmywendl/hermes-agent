@@ -163,7 +163,9 @@ def test_missing_worker_tool_stops_before_turn(tmp_path, monkeypatch):
                 root = str(Path(__file__).resolve().parents[3])
                 env = {'PYTHONPATH':root, DELEGATED_CHILD_ENV_MARKER:''}
                 env.update({key:os.environ[key] for key in (*KANBAN_ENV_KEYS, 'HERMES_KANBAN_DB',
-                           'HERMES_KANBAN_BOARD', 'HERMES_HOME') if key in os.environ})
+                           'HERMES_KANBAN_BOARD') if key in os.environ})
+                if os.environ.get('HERMES_HOME'):
+                    env['HERMES_HOME'] = os.environ['HERMES_HOME']
                 args = (['-P'] if sys.version_info >= (3, 11) else []) + [
                     '-m', 'agent.transports.hermes_tools_mcp_server']
                 return {'config': {'mcp_servers': {'hermes-tools': {
@@ -174,6 +176,7 @@ def test_missing_worker_tool_stops_before_turn(tmp_path, monkeypatch):
                               'tools':{'kanban_show': {}}, 'toolsError':None}]}
     monkeypatch.setenv('HERMES_KANBAN_TASK', 't_disposable')
     monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path/'outside.db'))
+    monkeypatch.setenv('HERMES_HOME', '')
     workspace = tmp_path/'workspace'; workspace.mkdir()
     session=CodexAppServerSession(cwd=str(workspace), client_factory=Client)
     with pytest.raises(CodexAppServerError, match='missing required tools'):

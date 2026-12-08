@@ -326,9 +326,11 @@ class CodexAppServerSession:
 
         root = str(Path(__file__).resolve().parents[2])
         expected_env = {"PYTHONPATH": root, DELEGATED_CHILD_ENV_MARKER: ""}
-        for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_HOME"):
+        for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
             if key in os.environ:
                 expected_env[key] = os.environ[key]
+        if os.environ.get("HERMES_HOME"):
+            expected_env["HERMES_HOME"] = os.environ["HERMES_HOME"]
         expected_args = (["-P"] if sys.version_info >= (3, 11) else []) + [
             "-m", "agent.transports.hermes_tools_mcp_server",
         ]

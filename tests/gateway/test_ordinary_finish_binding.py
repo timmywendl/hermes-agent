@@ -51,3 +51,22 @@ def test_ordinary_terminal_binding_refuses_wrong_claim_or_superseded_run(claimed
         conn.commit()
         with pytest.raises(RuntimeStoreError, match='unknown_execution'):
             _bind_owner_admission(conn, params, 's', request, 'a', allow_completed_ordinary=True)
+
+
+@pytest.mark.parametrize(('task_status', 'run_status', 'outcome'), [
+    ('todo', 'blocked', 'blocked'), ('triage', 'blocked', 'blocked'),
+    ('todo', 'todo', 'changes_requested'), ('archived', 'done', 'completed'),
+    ('ready', 'blocked', 'blocked'),
+])
+def test_ordinary_binding_accepts_settled_run_after_task_moves(claimed, task_status, run_status, outcome):
+    task, request = claimed
+    params = {'task_id': task.id, 'run_id': task.current_run_id, 'claim_lock': task.claim_lock}
+    with kbc.connect_closing(board='owned') as conn:
+        assert kb.complete_task(conn, task.id, summary='done', expected_run_id=task.current_run_id,
+                                expected_claim_lock=task.claim_lock)
+        conn.execute('UPDATE tasks SET status=? WHERE id=?', (task_status, task.id))
+        conn.execute('UPDATE task_runs SET status=?,outcome=? WHERE id=?', (run_status, outcome, task.current_run_id))
+        conn.commit()
+        _bind_owner_admission(conn, params, 's', request, 'a', allow_completed_ordinary=True)
+        assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='owner_admission_bound'",
+                            (task.id,)).fetchone()[0] == 1

@@ -381,10 +381,10 @@ def _bind_owner_admission(conn, params, session_id, request_id, admission_id, *,
             return
         live = (task.status == 'running' and task.current_run_id == params['run_id']
                 and task.claim_lock == params['claim_lock'])
-        settled = (task.status, run['status'], run['outcome']) in {
-            ('done', 'done', 'completed'), ('review', 'review', 'review_requested'),
-            ('blocked', 'blocked', 'blocked'), ('scheduled', 'scheduled', 'scheduled'),
-            ('ready', 'ready', 'changes_requested'),
+        settled = (run['status'], run['outcome']) in {
+            ('done', 'completed'), ('review', 'review_requested'),
+            ('blocked', 'blocked'), ('scheduled', 'scheduled'),
+            ('ready', 'changes_requested'), ('todo', 'changes_requested'),
         }
         completed = (allow_completed_ordinary and params.get('execution_grant') is None
                      and task.current_run_id is None and settled

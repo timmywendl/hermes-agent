@@ -19,6 +19,7 @@ def publication_intent(repo: str, base: str, branch: str, head: str, attempt: bo
     This worker interface never provides the operator-only reconcile operation.
     """
     from agent.delegation_context import is_dispatcher_owned_worker_context
+    from agent.transports.kanban_worker_commit import _validate_git_environment
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
     from hermes_cli.kanban_db_workspace import _required_git
     from hermes_cli.kanban_pr_acceptance_store import record_publication_intent
@@ -39,6 +40,7 @@ def publication_intent(repo: str, base: str, branch: str, head: str, attempt: bo
             if not task or not task.workspace_path:
                 return json.dumps({"error": "publication workspace unavailable"})
             workspace = Path(task.workspace_path)
+            _validate_git_environment(workspace.resolve(strict=True))
             if (_required_git(workspace, "rev-parse", "HEAD") != head
                     or _required_git(workspace, "branch", "--show-current") != branch):
                 return json.dumps({"error": "publication HEAD or branch differs from the workspace"})

@@ -208,6 +208,21 @@ def test_refuses_git_executable_from_workspace(claimed_worktree, monkeypatch):
     assert not marker.exists()
 
 
+def test_publication_intent_rejects_workspace_git_before_invocation(claimed_worktree, monkeypatch):
+    from agent.transports.kanban_publication_mcp import publication_intent
+
+    workspace, _ = claimed_worktree
+    head = git(workspace, 'rev-parse', 'HEAD')
+    marker = workspace/'fake-git-ran'
+    executable = workspace/'git'
+    executable.write_text('#!/bin/sh\ntouch ' + str(marker) + '\n')
+    executable.chmod(0o700)
+    monkeypatch.setenv('PATH', str(workspace) + os.pathsep + os.environ['PATH'])
+    result = json.loads(publication_intent('fixture/repo', 'main', 'fixture/worker', head))
+    assert 'error' in result
+    assert not marker.exists()
+
+
 def test_refuses_review_run(claimed_worktree):
     workspace, task = claimed_worktree
     before = git(workspace, 'rev-parse', 'HEAD')
@@ -279,7 +294,7 @@ def fake_publication(claimed_worktree, tmp_path, monkeypatch):
         'elif "/pulls?" in endpoint:\n'
         ' print(json.dumps([[json.loads(state.read_text())] if state.exists() else []]))\n'
         'else:\n'
-        ' print(state.read_text())\n')
+        ' pr=json.loads(state.read_text()); pr["head"]["sha"]=subprocess.check_output(["git","--git-dir",remote,"rev-parse","refs/heads/fixture/worker"],text=True).strip(); print(json.dumps(pr))\n')
     gh.chmod(0o700)
     monkeypatch.setenv('PATH', str(fakebin) + os.pathsep + os.environ['PATH'])
     monkeypatch.setattr(publisher, '_github_url', lambda _: remote.as_uri())
@@ -326,6 +341,48 @@ def test_publishes_one_draft_and_hands_off(fake_publication):
                                  expected_run_id=task.current_run_id, expected_claim_lock=task.claim_lock,
                                  metadata={'published_pr':result['published_pr'], 'head_sha':args['head']})
         assert kb.get_task(conn, task.id).status == 'review'
+
+
+@pytest.mark.platforms('macos')
+def test_review_revision_pushes_to_original_draft_once(fake_publication, monkeypatch):
+    from agent.transports.kanban_publication_mcp import publication_intent
+    from hermes_cli.profiles import create_profile
+
+    workspace, first, remote, _, count, _ = fake_publication
+    create_profile('reviewer', no_alias=True)
+    (workspace/'file.txt').write_text('first\n')
+    assert call(['file.txt'])['status'] == 'COMMITTED'
+    args = _publication_args(workspace)
+    published = json.loads(publication_intent(**args, attempt=True))
+    url = published['published_pr']
+    with kbc.connect_closing() as conn:
+        assert kb.request_review(conn, first.id, reviewer='reviewer', expected_run_id=first.current_run_id,
+            expected_claim_lock=first.claim_lock, metadata={'published_pr':url, 'head_sha':args['head']})
+        review = kb.claim_review_task(conn, first.id, claimer='reviewer:test')
+        db = Path(conn.execute('PRAGMA database_list').fetchone()[2])
+        monkeypatch.setattr(kb, 'kanban_db_path', lambda board=None: db)
+        request = 'kanban:' + json.dumps(['default', first.id, review.current_run_id], separators=(',', ':'))
+        kb._append_event(conn, first.id, 'owner_admitted', {'session_id':'s', 'request_id':request,
+            'db':'/owner/state.db', 'pid':123, 'birth':42.0}, run_id=review.current_run_id)
+        kb._append_event(conn, first.id, 'owner_admission_bound', {'session_id':'s', 'request_id':request,
+            'admission_id':'a'}, run_id=review.current_run_id)
+        assert kb.request_changes(conn, first.id, reason='revise', expected_run_id=review.current_run_id,
+                                  expected_claim_lock=review.claim_lock) == (True, 'default')
+        second = kb.claim_task(conn, first.id, claimer='developer:second')
+        assert kbw.resolve_workspace(second, conn=conn) == workspace
+    monkeypatch.setenv('HERMES_KANBAN_RUN_ID', str(second.current_run_id))
+    monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', second.claim_lock)
+    (workspace/'file.txt').write_text('revised\n')
+    assert call(['file.txt'])['status'] == 'COMMITTED'
+    revised = _publication_args(workspace)
+    result = json.loads(publication_intent(**revised, attempt=True))
+    assert result == {'status':'PUBLISHED', 'published_pr':url, 'head_sha':revised['head']}
+    assert git(remote, 'rev-parse', 'refs/heads/fixture/worker') == revised['head']
+    assert count.read_text() == '1'
+    assert 'error' in json.loads(publication_intent(**revised, attempt=True))
+    with kbc.connect_closing() as conn:
+        assert kb.request_review(conn, first.id, reviewer='reviewer', expected_run_id=second.current_run_id,
+            expected_claim_lock=second.claim_lock, metadata={'published_pr':url, 'head_sha':revised['head']})
 
 
 @pytest.mark.platforms('macos')

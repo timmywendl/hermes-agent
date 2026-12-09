@@ -186,6 +186,71 @@ def _require_pr_title(title: str) -> None:
         raise ValueError("publication requires a valid single-line PR title")
 
 
+def _revision_handoff(conn, task_id, run_id, repo, base, branch):
+    """Only an already verified original handoff can authorize a push-only revision."""
+    from hermes_cli import kanban_pr_acceptance_store as store
+
+    prior = store._wave2_event(conn, task_id, 'wave2_handoff')
+    attempt = store._wave2_event(conn, task_id, 'wave2_publication_attempt')
+    if not prior or not attempt or not store._valid_first_handoff(conn, task_id, attempt):
+        return None
+    data = prior[1]
+    if (data.get('run_id') == run_id or any(data.get(k) != v for k, v in
+            {'base': base, 'branch': branch}.items()) or not isinstance(data.get('url'), str)
+            or not data['url'].startswith(f'https://github.com/{repo}/pull/')):
+        raise ValueError('previous review handoff differs from the revision target')
+    return data
+
+
+def _require_unspent_push(conn, task_id, run_id, revision):
+    if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='wave2_push_attempt'",
+                    (task_id, run_id)).fetchone() or (revision is None and conn.execute(
+                    "SELECT 1 FROM task_events WHERE task_id=? AND kind IN "
+                    "('wave2_push_attempt','wave2_publication_attempt')", (task_id,)).fetchone()):
+        raise ValueError("publication was already attempted; operator reconciliation is required")
+
+
+def _require_current_intent(conn, task_id, run_id, repo, base, branch, head, revision):
+    from hermes_cli import kanban_pr_acceptance_store as store
+
+    target = {"repo": repo, "base": base, "branch": branch}
+    intent = store._wave2_event(conn, task_id, "wave2_publication_intent", run_id)
+    _require_unspent_push(conn, task_id, run_id, revision)
+    if (store._authorized_publication_target(conn, task_id) != target or not intent
+            or any(intent[1].get(k) != v for k, v in {**target, "head": head}.items())
+            or _revision_handoff(conn, task_id, run_id, repo, base, branch) != revision):
+        raise ValueError("publication intent differs or the one-shot attempt is already spent")
+    return target
+
+
+def _finish_revision(conn, task, admission, workspace, git_dir, state, source_paths, revision, intent, env):
+    from hermes_cli import kanban_db as kb, kanban_db_workspace as kbw
+    from hermes_cli import kanban_execution_grant as keg, kanban_pr_acceptance as ghapi
+
+    if not ghapi.verify_publication(revision['url'], intent, assignee=task.assignee, child_env=env):
+        raise ValueError("revised Draft PR identity is UNKNOWN")
+    with kb.write_txn(conn):
+        kbw._check_workspace_claim(conn, task)
+        kbw._verify_admitted_checkout(workspace, admission, initial=False)
+        _require_clean_head(workspace, git_dir, intent['branch'], intent['head'])
+        if keg._transition_state(conn, task.id, "worker_publication", expected_run_id=task.current_run_id) != state:
+            raise ValueError("authority changed after revision push")
+        if state is not None:
+            keg._revalidate_source_boundary(conn, state[1], source_paths)
+    return {"status": "PUBLISHED", "published_pr": revision['url'], "head_sha": intent['head']}
+
+
+def _check_remote_before_push(repo, base, branch, revision, assignee, env):
+    from hermes_cli import kanban_pr_acceptance as ghapi
+
+    if revision:
+        old = {"repo": repo, "base": base, "branch": branch, "head": revision['head']}
+        if not ghapi.verify_publication(revision['url'], old, assignee=assignee, child_env=env):
+            raise ValueError("existing Draft PR identity is UNKNOWN")
+    elif not _no_conflicting_prs(repo, branch, env):
+        raise ValueError("existing PR state is not clear before push")
+
+
 def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base: str,
                     branch: str, head: str) -> dict:
     """Push and create once; any uncertain result requires operator reconciliation."""
@@ -207,9 +272,8 @@ def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base:
         if not task or task.current_run_id != run_id or task.claim_lock != claim_lock or not task.assignee:
             raise ValueError("publication requires the exact assigned Task, Run and Claim")
         _require_pr_title(task.title)
-        if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind IN "
-                        "('wave2_push_attempt','wave2_publication_attempt')", (task_id,)).fetchone():
-            raise ValueError("publication was already attempted; operator reconciliation is required")
+        revision = _revision_handoff(conn, task_id, run_id, repo, base, branch)
+        _require_unspent_push(conn, task_id, run_id, revision)
         admission = kbw._created_workspace_admission(conn, task_id)
         binding = kbw._read_workspace_binding(conn, task)
         if (not admission or not binding or binding.get("admission") != admission
@@ -232,8 +296,7 @@ def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base:
         credentials, git, gh, profile = _profile_credentials(task.assignee, workspace)
         with tempfile.TemporaryDirectory(prefix="hermes-publish-home-", dir=profile) as child_home:
             env = _child_env(credentials, git, gh, child_home)
-            if not _no_conflicting_prs(repo, branch, env):
-                raise ValueError("existing PR state is not clear before push")
+            _check_remote_before_push(repo, base, branch, revision, task.assignee, env)
             with kb.write_txn(conn):
                 kbw._check_workspace_claim(conn, task)
                 kbw._verify_admitted_checkout(workspace, admission, initial=False)
@@ -246,15 +309,13 @@ def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base:
                     keg._revalidate_source_boundary(conn, state[1], source_paths)
                 elif not _ordinary_developer_claim(conn, task_id, run_id, claim_lock):
                     raise ValueError("developer claim changed before publication")
-                target = {"repo": repo, "base": base, "branch": branch}
-                intent = store._wave2_event(conn, task_id, "wave2_publication_intent", run_id)
-                if (store._authorized_publication_target(conn, task_id) != target or not intent
-                        or any(intent[1].get(k) != v for k, v in {**target, "head": head}.items())
-                        or conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind IN "
-                                        "('wave2_push_attempt','wave2_publication_attempt')", (task_id,)).fetchone()):
-                    raise ValueError("publication intent differs or the one-shot attempt is already spent")
+                target = _require_current_intent(conn, task_id, run_id, repo, base, branch, head, revision)
                 kb._append_event(conn, task_id, "wave2_push_attempt", {**target, "head": head}, run_id=run_id)
             _push_exact(common, head, branch, url, git, gh, env)
+            if revision:
+                intent = {"repo": repo, "base": base, "branch": branch, "head": head}
+                return _finish_revision(conn, task, admission, workspace, git_dir, state, source_paths,
+                                        revision, intent, env)
             if not ghapi.publication_ready(repo, base, branch, head, assignee=task.assignee, child_env=env):
                 raise ValueError("pushed ref or existing PR state is UNKNOWN")
             with kb.write_txn(conn):

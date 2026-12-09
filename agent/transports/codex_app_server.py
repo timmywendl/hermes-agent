@@ -13,8 +13,10 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
 from agent.deadline import kill_process_tree
@@ -80,6 +82,86 @@ def _reap_snapshotted(descendants: list[Any]) -> None:
             child.kill()
 
 
+WORKER_POLICY_ENV = "_HERMES_KANBAN_WORKER_FILESYSTEM_POLICY"
+WORKER_CODEX_BIN_ENV = "_HERMES_KANBAN_WORKER_CODEX_BIN"
+
+
+def _require_unlinked_credential_file(path: Path) -> None:
+    import stat
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("worker credential file must be a single-link regular file")
+
+
+def worker_filesystem_permissions(cwd: str, codex_bin: str = "codex") -> dict[str, str]:
+    """Keep the worker's writable checkout away from its Board and profile."""
+    from agent.secret_scope import load_env_file
+    from hermes_cli.kanban_pr_acceptance import _gh_env
+    from hermes_constants import get_hermes_home
+
+    workspace = Path(cwd).resolve()
+    board = Path(os.environ["HERMES_KANBAN_DB"]).resolve()
+    profile = Path(get_hermes_home()).resolve()
+    _require_unlinked_credential_file(profile / ".env")
+    _require_unlinked_credential_file(Path.home() / ".git-credentials")
+    default_gh = (Path.home() / ".config" / "gh").resolve()
+    for name in ("hosts.yml", "config.yml"):
+        _require_unlinked_credential_file(default_gh / name)
+    hidden = {profile, board.parent,
+              default_gh,
+              (Path.home() / "Library" / "Keychains").resolve(),
+              (Path.home() / ".git-credentials").resolve()}
+    scoped_env = _gh_env(str(profile)) or {}
+    configured_gh_dirs = {os.environ.get("GH_CONFIG_DIR"), load_env_file(profile / ".env").get("GH_CONFIG_DIR"),
+                          scoped_env.get("GH_CONFIG_DIR")}
+    for directory in configured_gh_dirs - {None, ""}:
+        gh_dir = Path(directory).expanduser()
+        if not gh_dir.is_absolute():
+            raise ValueError("worker GitHub config directory must be absolute")
+        gh_dir = gh_dir.resolve()
+        for name in ("hosts.yml", "config.yml"):
+            _require_unlinked_credential_file(gh_dir / name)
+        hidden.add(gh_dir)
+    root = os.environ.get("HERMES_KANBAN_WORKSPACES_ROOT", "")
+    task_id = os.environ.get("HERMES_KANBAN_TASK", "")
+    scratch = bool(root and task_id and Path(task_id).name == task_id
+                   and workspace == (Path(root).resolve() / task_id))
+    if any((workspace.is_relative_to(path) and not (scratch and path in {profile, board.parent}))
+           or path.is_relative_to(workspace) for path in hidden):
+        raise ValueError("worker workspace overlaps a protected profile or Board path")
+    permissions = {**{str(path): "deny" for path in sorted(hidden)}, str(workspace): "write"}
+    from hermes_platform.host.facts import os_family
+
+    if os_family() == "darwin":
+        import shutil
+
+        # An alias outside the Profile has its own pathname in Seatbelt. Deny
+        # normal user-writable roots, then grant just the admitted workspace.
+        for path in ("/Users", "/private", "/Volumes", "/opt", "/Applications", "/usr/local"):
+            permissions[path] = "deny"
+        permissions["/private/var/select"] = "read"
+        codex = shutil.which(codex_bin)
+        if not codex:
+            raise ValueError("worker Codex executable is unavailable")
+        permissions[str(Path(codex).absolute().parent)] = "read"
+        permissions[str(Path(codex).resolve().parent)] = "read"
+        permissions[str(workspace)] = "write"
+        def onerror(error):
+            raise error
+
+        for directory, _, files in os.walk(workspace, followlinks=False, onerror=onerror):
+            for filename in files:
+                path = Path(directory) / filename
+                info = path.lstat()
+                if not path.is_symlink() and info.st_nlink > 1:
+                    permissions[str(path)] = "deny"
+    return permissions
+
+
 class CodexAppServerClient:
     """Minimal synchronous JSON-RPC 2.0 client for ``codex app-server`` over stdio.
 
@@ -91,6 +173,7 @@ class CodexAppServerClient:
     def __init__(
         self, codex_bin: str = "codex", codex_home: Optional[str] = None,
         extra_args: Optional[list[str]] = None, env: Optional[dict[str, str]] = None,
+        cwd: Optional[str] = None,
     ) -> None:
         self._codex_bin = codex_bin
         # codex needs LLM provider creds but must not receive Tier-1 Hermes secrets (gateway/GitHub/infra tokens).
@@ -119,21 +202,50 @@ class CodexAppServerClient:
         # the whole executor process ownership.
         owned_task = os.environ.get("HERMES_KANBAN_TASK") and is_dispatcher_owned_worker_context()
         if owned_task:
-            for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+            # The managed worker needs its own interpreter and server, even when
+            # the user's general Codex MCP configuration disables hermes-tools.
+            trusted_root = str(Path(__file__).resolve().parents[2])
+            permissions = worker_filesystem_permissions(cwd or os.getcwd(), codex_bin)
+            policy = json.dumps(permissions, sort_keys=True, separators=(",", ":"))
+            python_args = (["-P"] if sys.version_info >= (3, 11) else []) + [
+                "-m", "agent.transports.hermes_tools_mcp_server",
+            ]
+            cmd += [
+                "-c", "notify=[]",
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.enabled=true',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.default_tools_approval_mode="approve"',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.tool_timeout_sec=480',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.command={json.dumps(sys.executable)}',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.args={json.dumps(python_args)}',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.cwd={json.dumps(trusted_root)}',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.PYTHONPATH={json.dumps(trusted_root)}',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.HERMES_QUIET="1"',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.HERMES_REDACT_SECRETS="1"',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{WORKER_CODEX_BIN_ENV}={json.dumps(codex_bin)}',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{WORKER_POLICY_ENV}={json.dumps(policy)}',
+            ]
+            if os.environ.get("HERMES_HOME"):
+                cmd += ["-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.HERMES_HOME={json.dumps(os.environ["HERMES_HOME"])}']
+            for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
                 if key in os.environ:
                     cmd += ["-c", f"mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{key}={json.dumps(os.environ[key])}"]
             cmd += ["-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{DELEGATED_CHILD_ENV_MARKER}=""']
         spawn_env = delegated_child_subprocess_env(spawn_env)
-        # Kanban workers must write handoff/status to the board DB outside the
-        # workspace: keep the sandbox on, add the Kanban root as writable.
+        # Only the MCP server writes the board. The model-driven shell must not
+        # receive a writable board root, including for direct SQLite access.
         if owned_task:
-            kanban_db = spawn_env.get("HERMES_KANBAN_DB")
-            default_root = os.path.join(spawn_env.get("HERMES_HOME", os.path.expanduser("~/.hermes")), "kanban")
-            kanban_root = os.path.dirname(kanban_db) if kanban_db else spawn_env.get("HERMES_KANBAN_ROOT", default_root)
+            # A named profile is selected on thread/start and thread/resume.  A
+            # read-only base avoids :workspace's implicit temporary write roots.
+            filesystem = ",".join(f"{json.dumps(path)}={json.dumps(mode)}"
+                                  for path, mode in permissions.items())
             cmd += [
+                "-c", 'permissions.hermes_worker.extends=":read-only"',
+                "-c", f"permissions.hermes_worker.filesystem={{{filesystem}}}",
                 "-c", 'sandbox_mode="workspace-write"',
-                "-c", f'sandbox_workspace_write.writable_roots=["{kanban_root}"]',
+                "-c", "sandbox_workspace_write.writable_roots=[]",
                 "-c", "sandbox_workspace_write.network_access=false",
+                "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
             ]
         # Codex emits tracing to stderr; default WARN keeps it quiet for users.
         spawn_env.setdefault("RUST_LOG", "warn")
@@ -145,7 +257,7 @@ class CodexAppServerClient:
 
         self._proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            bufsize=0, env=spawn_env, creationflags=windows_hide_flags(),
+            bufsize=0, env=spawn_env, cwd=cwd, creationflags=windows_hide_flags(),
         )
         self._next_id = 1
         self._pending: dict[int, queue.Queue] = {}  # request id -> single-slot reply queue

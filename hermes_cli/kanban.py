@@ -1123,7 +1123,9 @@ def _publication_recovery_grant(path):
 
 def _cmd_publication_intent(args: argparse.Namespace) -> int:
     from hermes_cli.kanban_pr_acceptance import publication_ready, reconcile_publication
-    from hermes_cli.kanban_pr_acceptance_store import publication_recovery_snapshot, record_publication_intent
+    from hermes_cli.kanban_pr_acceptance_store import (
+        ordinary_publication_recovery_snapshot, publication_recovery_snapshot, record_publication_intent,
+    )
     if args.reconcile:
         import sqlite3
         from hermes_cli.sqlite_safe_read import connect_tracked
@@ -1133,20 +1135,21 @@ def _cmd_publication_intent(args: argparse.Namespace) -> int:
         try:
             path = kb.kanban_db_path().resolve()
             grant = _publication_recovery_grant(path)
-            if grant is None:
-                return _err("publication UNKNOWN; Task Grant required")
             with contextlib.closing(connect_tracked(path.as_uri() + '?mode=ro', connect_fn=sqlite3.connect,
                                                     uri=True, isolation_level=None)) as conn:
-                snapshot = publication_recovery_snapshot(conn, args.task_id, grant)
+                def read_snapshot():
+                    granted = publication_recovery_snapshot(conn, args.task_id, grant) if grant is not None else None
+                    return (granted, True) if granted else (ordinary_publication_recovery_snapshot(conn, args.task_id), False)
+                snapshot, granted = read_snapshot()
                 if not snapshot or snapshot[2] != {'repo': args.repo, 'base': args.base, 'branch': args.branch} or snapshot[3] != args.head:
                     return _err("publication UNKNOWN; do not create another PR")
-                _, original_run, target, head, _profile, contract, intent_id, attempt_id = snapshot
-                # Recovery is the granted operator's GitHub read, not the old
-                # Worker's credential context or an adoption of its authority.
-                url = reconcile_publication(**target, head=head, assignee=None)
+                _, original_run, target, head, profile, contract, intent_id, attempt_id = snapshot
+                # This read never adopts the old Worker's authority. Ordinary
+                # recovery reads using its original assignee's Profile.
+                url = reconcile_publication(**target, head=head, assignee=None if granted else profile)
                 if (not url or (contract != target['repo'] and contract != url)
                         or _publication_recovery_grant(path) != grant
-                        or publication_recovery_snapshot(conn, args.task_id, grant) != snapshot):
+                        or read_snapshot() != (snapshot, granted)):
                     return _err("publication UNKNOWN; do not create another PR")
         except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError):
             return _err("publication UNKNOWN; do not create another PR")

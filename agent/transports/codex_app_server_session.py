@@ -10,11 +10,15 @@ reader threads feed queues that this adapter polls, like the chat_completions lo
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
+import re
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.codex_responses_adapter import _format_responses_error
@@ -250,6 +254,7 @@ class CodexAppServerSession:
 
         self._client: Optional[CodexAppServerClient] = None
         self._thread_id: Optional[str] = None
+        self._worker_permissions: Optional[dict[str, str]] = None
         self._interrupt_event = threading.Event()
         self._active_turn_id: Optional[str] = None
         self._active_turn_lock = threading.Lock()
@@ -262,16 +267,40 @@ class CodexAppServerSession:
         """Spawn, handshake, and ``thread/start`` (or ``thread/resume`` for a stored id); idempotent, returns
         the codex thread id. A failed resume raises :class:`CodexThreadResumeError` once; the next call
         starts a fresh thread on the same handshaken client."""
+        from agent.delegation_context import owned_kanban_task
+
+        if owned_kanban_task():
+            from agent.transports.codex_app_server import worker_filesystem_permissions
+
+            board = os.environ.get("HERMES_KANBAN_DB", "")
+            workspace = Path(self._cwd).resolve()
+            if not board or Path(board).resolve().is_relative_to(workspace):
+                raise CodexAppServerError(code=-32000, message="worker Board must be outside the writable workspace")
+            if Path(__file__).resolve().parents[2].is_relative_to(workspace):
+                raise CodexAppServerError(code=-32000, message="worker MCP source must be outside the writable workspace")
+            try:
+                permissions = worker_filesystem_permissions(self._cwd, self._codex_bin)
+            except (KeyError, OSError, ValueError) as exc:
+                raise CodexAppServerError(code=-32000, message=f"worker isolation unavailable: {exc}") from exc
+            if self._thread_id is not None and permissions != self._worker_permissions:
+                raise CodexAppServerError(code=-32000, message="worker filesystem policy changed; restart required")
         if self._thread_id is not None:
             return self._thread_id
         if self._client is None:
-            self._client = self._client_factory(codex_bin=self._codex_bin, codex_home=self._codex_home)
-            self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
-        # Permissions are NOT sent on thread/start: codex gates ``thread/start.permissions``
-        # behind experimentalApi + a matching ``[permissions]`` table in ~/.codex/config.toml.
+            kwargs = {"cwd": self._cwd} if owned_kanban_task() else {}
+            self._client = self._client_factory(codex_bin=self._codex_bin, codex_home=self._codex_home, **kwargs)
+            capabilities = {"experimentalApi": True} if owned_kanban_task() else None
+            self._client.initialize(client_name="hermes", client_title="Hermes Agent",
+                                    client_version=_get_hermes_version(), capabilities=capabilities)
+            if owned_kanban_task():
+                self._isolate_worker_mcp_config()
+        # Owned workers select the pinned named permission profile; interactive
+        # sessions retain Codex's configured defaults.
         # Hermes supplies the agent identity through its own system prompt; ``personality: "none"`` strips
         # codex's built-in "# Personality" section from the base instructions so it cannot compete (#72104).
         params: dict[str, Any] = {"cwd": self._cwd, "personality": "none"}
+        if owned_kanban_task():
+            params["permissions"] = "hermes_worker"
         if self._developer_instructions and self._developer_instructions.strip():
             params["developerInstructions"] = self._developer_instructions
         if self._model_provider:
@@ -297,8 +326,123 @@ class CodexAppServerSession:
                 )
             self._service_tier_sent = None  # a new thread runs codex's own configured tier
             logger.info("codex app-server thread started: id=%s profile=%s cwd=%s", thread_id[:8], self._permission_profile, self._cwd)
+        if owned_kanban_task():
+            try:
+                self._verify_worker_mcp(thread_id)
+            except Exception:
+                self._client.close()
+                self._client = None
+                raise
+            self._worker_permissions = permissions
         self._thread_id = thread_id
         return thread_id
+
+    def _isolate_worker_mcp_config(self) -> None:
+        """Disable configured third-party MCP servers before creating the worker thread."""
+        from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
+        from agent.transports.codex_app_server import WORKER_CODEX_BIN_ENV, WORKER_POLICY_ENV, worker_filesystem_permissions
+
+        root = str(Path(__file__).resolve().parents[2])
+        expected_env = {"PYTHONPATH": root, DELEGATED_CHILD_ENV_MARKER: "", "HERMES_QUIET": "1",
+                        "HERMES_REDACT_SECRETS": "1",
+                        WORKER_CODEX_BIN_ENV: self._codex_bin,
+                        WORKER_POLICY_ENV: json.dumps(worker_filesystem_permissions(self._cwd, self._codex_bin),
+                                                      sort_keys=True, separators=(",", ":"))}
+        for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
+            if key in os.environ:
+                expected_env[key] = os.environ[key]
+        if os.environ.get("HERMES_HOME"):
+            expected_env["HERMES_HOME"] = os.environ["HERMES_HOME"]
+        expected_args = (["-P"] if sys.version_info >= (3, 11) else []) + [
+            "-m", "agent.transports.hermes_tools_mcp_server",
+        ]
+
+        def validate_server(servers):
+            server = servers.get(HERMES_TOOLS_MCP_SERVER_NAME)
+            if (not isinstance(server, dict) or server.get("command") != sys.executable
+                    or server.get("args") != expected_args or server.get("cwd") != root
+                    or server.get("env") != expected_env or server.get("enabled") is not True
+                    or server.get("url") or server.get("default_tools_approval_mode") != "approve"
+                    or server.get("tool_timeout_sec") != 480 or server.get("tools")):
+                raise ValueError("worker MCP server configuration is not the trusted local entry")
+
+        def validate_permissions(config):
+            profile = (config.get("permissions") or {}).get("hermes_worker")
+            if not isinstance(profile, dict):
+                raise ValueError("worker permission profile is unavailable")
+            filesystem = profile.get("filesystem")
+            expected = {**worker_filesystem_permissions(self._cwd, self._codex_bin), "glob_scan_max_depth": None}
+            if (profile.get("extends") != ":read-only" or profile.get("workspace_roots") is not None
+                    or profile.get("network") is not None or filesystem != expected):
+                raise ValueError("worker permission profile differs from the restricted configuration")
+
+        assert self._client is not None
+        try:
+            response = self._client.request("config/read", {"cwd": self._cwd, "includeLayers": False}, timeout=10)
+            validate_permissions(response["config"])
+            if response["config"].get("notify") not in (None, []):
+                raise ValueError("unscoped Codex notification command remains enabled")
+            servers = response["config"]["mcp_servers"]
+            if not isinstance(servers, dict):
+                raise ValueError("invalid MCP configuration")
+            validate_server(servers)
+            others = [name for name, config in servers.items()
+                      if name != HERMES_TOOLS_MCP_SERVER_NAME and config.get("enabled", True)]
+            if not others:
+                return
+            if any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in others):
+                raise ValueError("unsupported MCP server name")
+            self._client.close()
+            args = [item for name in others for item in ("-c", f"mcp_servers.{name}.enabled=false")]
+            self._client = self._client_factory(codex_bin=self._codex_bin, codex_home=self._codex_home,
+                                                extra_args=args, cwd=self._cwd)
+            self._client.initialize(client_name="hermes", client_title="Hermes Agent",
+                                    client_version=_get_hermes_version(), capabilities={"experimentalApi": True})
+            effective = self._client.request("config/read", {"cwd": self._cwd, "includeLayers": False}, timeout=10)
+            validate_permissions(effective["config"])
+            if effective["config"].get("notify") not in (None, []):
+                raise ValueError("unscoped Codex notification command remains enabled")
+            entries = effective["config"]["mcp_servers"]
+            if isinstance(entries, dict):
+                validate_server(entries)
+            if not isinstance(entries, dict) or any(
+                name != HERMES_TOOLS_MCP_SERVER_NAME and config.get("enabled", True)
+                for name, config in entries.items()
+            ):
+                raise ValueError("unscoped MCP server remains enabled")
+        except Exception as exc:
+            self._client.close()
+            self._client = None
+            raise CodexAppServerError(code=-32000, message=f"worker MCP isolation failed: {exc}") from exc
+
+    def _verify_worker_mcp(self, thread_id: str) -> None:
+        """Do not start a worker turn until Codex has discovered its tools."""
+        from agent.transports.hermes_tools_mcp_server import WORKER_REQUIRED_TOOLS
+
+        assert self._client is not None
+        deadline = time.monotonic() + 15.0
+        while True:
+            cursor = None
+            found = None
+            while True:
+                params = {"threadId": thread_id, "detail": "toolsAndAuthOnly"}
+                if cursor:
+                    params["cursor"] = cursor
+                page = self._client.request("mcpServerStatus/list", params, timeout=10)
+                for server in page.get("data", []):
+                    if server.get("name") == HERMES_TOOLS_MCP_SERVER_NAME:
+                        found = server
+                cursor = page.get("nextCursor")
+                if not cursor:
+                    break
+            if found and found.get("runtimeStatus") == "connected" and not found.get("toolsError"):
+                missing = WORKER_REQUIRED_TOOLS - set(found.get("tools") or {})
+                if not missing:
+                    return
+                raise CodexAppServerError(code=-32000, message=f"worker MCP missing required tools: {sorted(missing)}")
+            if time.monotonic() >= deadline or (found and found.get("runtimeStatus") in {"failed", "disabled", "cancelled"}):
+                raise CodexAppServerError(code=-32000, message="worker MCP unavailable: hermes-tools did not connect")
+            time.sleep(0.2)
 
     def _resume_thread(self, wanted: str, params: dict[str, Any]) -> str:
         """``thread/resume`` for the stored id; the same thread/start params ride along so the resumed thread

@@ -608,15 +608,15 @@ def heartbeat_worker(
     *,
     note: Optional[str] = None,
     expected_run_id: Optional[int] = None,
+    expected_claim_lock: Optional[str] = None,
 ) -> bool:
-    """Record a ``heartbeat`` event + touch ``last_heartbeat_at``.
-
-    Liveness signal orthogonal to the PID check: a worker whose forked child
-    (train loop, crawl) is stuck can still have a live Python process.
-    Returns False if the task is not running or its claim expired.
-    """
+    """Record a heartbeat for a running worker, independently of PID liveness."""
     now = int(time.time())
     with _kb.write_txn(conn):
+        if expected_claim_lock is not None and not _kb._expected_live_worker_claim(
+            conn, task_id, expected_run_id, expected_claim_lock,
+        ):
+            return False
         sql = "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ? AND status = 'running'"
         params: tuple = (now, task_id)
         if expected_run_id is not None:

@@ -496,6 +496,25 @@ def _codex_developer_instructions(agent) -> str:
     developer_instructions = getattr(agent, "_cached_system_prompt", None) or ""
     if getattr(agent, "ephemeral_system_prompt", None):
         developer_instructions = (developer_instructions + "\n\n" + agent.ephemeral_system_prompt).strip()
+    from agent.delegation_context import owned_kanban_task
+    if owned_kanban_task():
+        developer_instructions += (
+            "\n\nFor this claimed Kanban worker, use the hermes-tools MCP tools for coordination. "
+            "The shell may not be able to read a linked worktree's shared Git metadata; do not "
+            "rely on shell Git commands or request elevated access. Edit and test the workspace "
+            "directly, and use the Hermes commit tool for Git operations. "
+            "When ready to commit, use `kanban_commit` with the exact changed paths and commit "
+            "identity. Check the returned workspace status before publication: remove only temporary "
+            "artifacts you created, preserve pre-existing or uncertain files, and stop if the "
+            "workspace cannot be made clean. For publication, call `kanban_publication_intent` with the exact repo, "
+            "base, branch and committed HEAD, first with attempt=false to record intent and then "
+            "with attempt=true once. The latter pushes that commit and creates and verifies the "
+            "Draft PR; call `kanban_request_review` with the reviewer profile and metadata keys "
+            "`published_pr` (returned URL) and `head_sha` (returned HEAD). Do not push "
+            "or create a PR from shell. If a commit or publication result is unknown, stop and "
+            "ask the operator to reconcile; never retry PR creation. Reconciliation is "
+            "operator-only. Do not write the board from shell."
+        )
     return developer_instructions
 
 

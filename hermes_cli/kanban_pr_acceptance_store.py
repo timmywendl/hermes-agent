@@ -33,6 +33,10 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, expected_claim_
     # Publication binds once. Retrying cannot replace the task's PR with a green sibling.
     if match and contract == match[1]:
         with write_txn(conn):
+            if expected_claim_lock is not None:
+                from hermes_cli.kanban_db import _expected_live_worker_claim
+                if not _expected_live_worker_claim(conn, task_id, expected_run_id, expected_claim_lock):
+                    return False
             if _snapshot(conn, task_id) != snapshot:
                 return False
             conn.execute("UPDATE tasks SET completion_contract=? WHERE id=?", (published_pr, task_id))
@@ -147,6 +151,39 @@ def _authorized_publication_target(conn, task_id):
     return target
 
 
+def ordinary_publication_recovery_snapshot(conn, task_id):
+    """Read a non-Grant Task's unique spent creation attempt without adopting it."""
+    import re
+    from hermes_cli.kanban_execution_grant import ISSUED_EVENT
+
+    if conn.in_transaction or conn.execute('SELECT 1 FROM task_events WHERE task_id=? AND kind=?',
+                                           (task_id, ISSUED_EVENT)).fetchone():
+        return None
+    version = conn.execute('PRAGMA data_version').fetchone()[0]
+    target = _authorized_publication_target(conn, task_id)
+    created = _wave2_event(conn, task_id, 'created')
+    if not created or created[1].get('creator_task_id') is not None:
+        return None
+    rows = conn.execute("SELECT id,run_id FROM task_events WHERE task_id=? AND kind='wave2_publication_attempt'",
+                        (task_id,)).fetchall()
+    if not target or len(rows) != 1:
+        return None
+    attempt = _wave2_event(conn, task_id, 'wave2_publication_attempt')
+    run_id = rows[0][1]
+    intents = conn.execute("SELECT id FROM task_events WHERE task_id=? AND run_id=? AND kind='wave2_publication_intent'",
+                           (task_id, run_id)).fetchall()
+    intent = _wave2_event(conn, task_id, 'wave2_publication_intent', run_id)
+    run = conn.execute('SELECT profile FROM task_runs WHERE task_id=? AND id=?', (task_id, run_id)).fetchone()
+    task = conn.execute('SELECT completion_contract FROM tasks WHERE id=?', (task_id,)).fetchone()
+    if (not attempt or not intent or len(intents) != 1 or intent[0] >= attempt[0]
+            or attempt[1] != intent[1] or not run or not run[0] or attempt[1].get('implementer') != run[0]
+            or any(attempt[1].get(k) != v for k, v in target.items())
+            or not re.fullmatch(r'[0-9a-f]{40}', str(attempt[1].get('head') or ''))
+            or not task or version != conn.execute('PRAGMA data_version').fetchone()[0]):
+        return None
+    return version, run_id, target, attempt[1]['head'], run[0], task[0], intent[0], attempt[0]
+
+
 def publication_recovery_snapshot(conn, task_id, grant):
     """Read the original spent attempt, without giving a later Run its authority."""
     import hashlib
@@ -219,7 +256,8 @@ def publication_recovery_snapshot(conn, task_id, grant):
     return version, run_id, target, attempt[1]['head'], run[0], task[0], intent[0], attempt[0]
 
 
-def record_publication_intent(conn, task_id, *, run_id, claim_lock, repo, base, branch, head, attempt=False):
+def record_publication_intent(conn, task_id, *, run_id, claim_lock, repo, base, branch, head, attempt=False,
+                              _allow_nested=False):
     """Persist a cooperative intent, or spend the one automatic create attempt.
 
     An attempt receipt is not retryable: loss of its response requires remote reconciliation.
@@ -231,7 +269,7 @@ def record_publication_intent(conn, task_id, *, run_id, claim_lock, repo, base, 
     if not (valid_publication_target(target, repo=repo)
             and isinstance(head, str) and re.fullmatch(r'[0-9a-f]{40}', head)):
         return False
-    with write_txn(conn):
+    with write_txn(conn, allow_nested=_allow_nested):
         row = _wave2_run(conn, task_id, run_id)
         task = conn.execute('SELECT completion_contract,branch_name FROM tasks WHERE id=?', (task_id,)).fetchone()
         if not row or row[2] != claim_lock or not task or not wave2_enabled(conn, task_id):
@@ -281,10 +319,14 @@ def prepare_wave2_handoff(conn, task_id, run_id, metadata, reviewer, expected_cl
     if attempt_run is None:
         return False
     if previous is None:
-        # The first observed PR must come from the exact reserved attempt, not
-        # a later Run or a different commit on the same branch.
-        if attempt_run[0] != run_id or attempt[1] != data:
+        original = _wave2_event(conn, task_id, 'wave2_publication_intent', attempt_run[0])
+        if not original or original[1] != attempt[1] or attempt[1] != data:
             return False
+        if attempt_run[0] != run_id:
+            from hermes_cli.kanban_pr_acceptance import reconcile_publication
+            if reconcile_publication(**{k: data[k] for k in ('repo', 'base', 'branch', 'head')},
+                                     assignee=row[4]) != url:
+                return False
     elif not _valid_first_handoff(conn, task_id, attempt):
         return False
     from hermes_cli.kanban_pr_acceptance import verify_publication
@@ -301,7 +343,7 @@ def _valid_first_handoff(conn, task_id, attempt):
     import json
     row = conn.execute("SELECT run_id,payload FROM task_events WHERE task_id=? AND kind='wave2_handoff' ORDER BY id LIMIT 1", (task_id,)).fetchone()
     attempt_row = conn.execute('SELECT run_id FROM task_events WHERE task_id=? AND id=?', (task_id, attempt[0])).fetchone()
-    if row is None or attempt_row is None or row[0] != attempt_row[0]:
+    if row is None or attempt_row is None:
         return False
     try:
         value = json.loads(row[1])
@@ -310,12 +352,13 @@ def _valid_first_handoff(conn, task_id, attempt):
     if not isinstance(value, dict):
         return False
     intent = _wave2_event(conn, task_id, 'wave2_publication_intent', row[0])
+    original = _wave2_event(conn, task_id, 'wave2_publication_intent', attempt_row[0])
     url = value.get('url')
     match = _PR.fullmatch(url) if isinstance(url, str) else None
-    return bool(match and match[1] == attempt[1].get('repo') and intent
+    return bool(match and match[1] == attempt[1].get('repo') and intent and original
                 and value.get('run_id') == row[0] and value.get('intent_id') == intent[0]
                 and value.get('attempt_id') == attempt[0] and value.get('previous_handoff_id') is None
-                and intent[1] == attempt[1] and value.get('head') == attempt[1].get('head')
+                and intent[1] == attempt[1] == original[1] and value.get('head') == attempt[1].get('head')
                 and all(value.get(k) == attempt[1].get(k) for k in ('base', 'branch')))
 
 
@@ -339,7 +382,8 @@ def validate_wave2_handoff(conn, task_id, handoff):
         return False
     if previous is None:
         attempt_run = conn.execute('SELECT run_id FROM task_events WHERE id=? AND task_id=?', (attempt[0], task_id)).fetchone()
-        if not attempt_run or attempt_run[0] != handoff['run_id'] or attempt[1] != intent[1]:
+        original = _wave2_event(conn, task_id, 'wave2_publication_intent', attempt_run[0]) if attempt_run else None
+        if not original or original[1] != attempt[1] or attempt[1] != intent[1]:
             return False
     return True
 
@@ -445,7 +489,7 @@ def event_gc_sql():
         "('created', 'decomposed', 'workspace_bound', 'ai_colleague_inert_creation_consumed', 'task_execution_grant_issued', "
         "'task_execution_grant_consumed', 'task_execution_grant_terminal') "
         "AND task_id IN (SELECT id FROM tasks WHERE status IN ('done', 'archived')) "
-        "AND (kind NOT IN ('owner_admitted', 'owner_admission_bound', 'wave2_publication_intent', 'wave2_publication_attempt', 'wave2_handoff', 'wave2_verdict') "
+        "AND (kind NOT IN ('owner_admitted', 'owner_admission_bound', 'wave2_publication_intent', 'wave2_publication_attempt', 'wave2_push_recovered', 'wave2_publication_recovered', 'wave2_handoff', 'wave2_verdict') "
         "OR task_id NOT IN (SELECT id FROM tasks WHERE created_by='ai-colleague-stage3' UNION "
         "SELECT task_id FROM task_events WHERE kind='created' AND CASE WHEN json_valid(payload) "
         "THEN json_extract(payload, '$.publication_protocol')='wave2_v1' ELSE 0 END))"

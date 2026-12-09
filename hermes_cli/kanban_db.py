@@ -2061,6 +2061,24 @@ def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[st
     return [(row["id"], row["status"]) for row in rows]
 
 
+def _expected_live_worker_claim(conn, task_id, run_id, claim_lock) -> bool:
+    """Check the exact worker claim; mutation callers recheck under the writer."""
+    if run_id is None or not claim_lock:
+        return False
+    row = conn.execute(
+        "SELECT t.status,t.current_run_id,t.claim_lock,t.claim_expires,r.status,r.claim_lock "
+        "FROM tasks t JOIN task_runs r ON r.id=t.current_run_id AND r.task_id=t.id WHERE t.id=?",
+        (task_id,),
+    ).fetchone()
+    try:
+        expires = _to_epoch(row[3]) if row else None
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return bool(row and (row[0], row[1], row[2], row[4], row[5]) ==
+                ('running', run_id, claim_lock, 'running', claim_lock)
+                and expires is not None and expires > int(time.time()))
+
+
 def _claim_and_open_run(
     conn: sqlite3.Connection, task_id: str, source_status: str, lock: str, expires: int, now: int,
     *, event_extra: Optional[dict] = None,
@@ -2261,12 +2279,14 @@ def goal_run_status(
 
 def heartbeat_claim(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None,
+    claimer: Optional[str] = None, expected_run_id: Optional[int] = None,
 ) -> bool:
     """Extend a running claim; True if we still own it."""
     expires = int(time.time()) + _resolve_claim_ttl_seconds(ttl_seconds)
     lock = claimer or _claimer_id()
     with write_txn(conn):
+        if expected_run_id is not None and not _expected_live_worker_claim(conn, task_id, expected_run_id, lock):
+            return False
         cur = conn.execute(
             "UPDATE tasks SET claim_expires = ? "
             "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, task_id, lock),
@@ -2636,6 +2656,10 @@ def complete_task(
     auditable event. Approving a card out of ``review`` stays exempt.
     """
     now = int(time.time())
+    if expected_claim_lock is not None and not _expected_live_worker_claim(
+        conn, task_id, expected_run_id, expected_claim_lock,
+    ):
+        return False
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
         return False
@@ -2648,8 +2672,10 @@ def complete_task(
         expected_run_id=expected_run_id,
     )
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
-    verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
-    _gate_empty_completion(conn, task_id, result=result, summary=summary)
+    verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result,
+                                         expected_run_id=expected_run_id, expected_claim_lock=expected_claim_lock)
+    _gate_empty_completion(conn, task_id, result=result, summary=summary,
+                           expected_run_id=expected_run_id, expected_claim_lock=expected_claim_lock)
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
     )
@@ -2658,6 +2684,10 @@ def complete_task(
     if acceptance is False:
         return False
     with write_txn(conn):
+        if expected_claim_lock is not None and not _expected_live_worker_claim(
+            conn, task_id, expected_run_id, expected_claim_lock,
+        ):
+            return False
         grant_receipt = _keg.validate_transition(
             conn,
             task_id,
@@ -2741,6 +2771,7 @@ _REVIEW_APPROVED_NOTE = "Review approved without additional evidence."
 
 def _gate_created_cards(
     conn: sqlite3.Connection, task_id: str, created_cards: Optional[Iterable[str]], preview_text: Optional[str],
+    *, expected_run_id: Optional[int] = None, expected_claim_lock: Optional[str] = None,
 ) -> list[str]:
     """Verify ``created_cards`` BEFORE the main write txn; returns the verified
     ids. A phantom id is recorded in its own tiny txn (auditable) then raised
@@ -2750,6 +2781,10 @@ def _gate_created_cards(
     verified_cards, phantom_cards = _verify_created_cards(conn, task_id, created_cards)
     if phantom_cards:
         with write_txn(conn):
+            if expected_claim_lock is not None and not _expected_live_worker_claim(
+                conn, task_id, expected_run_id, expected_claim_lock,
+            ):
+                raise ValueError("worker claim is no longer current")
             _append_event(
                 conn, task_id, "completion_blocked_hallucination",
                 {
@@ -2772,6 +2807,8 @@ def _gate_empty_completion(
     *,
     result: Optional[str],
     summary: Optional[str],
+    expected_run_id: Optional[int] = None,
+    expected_claim_lock: Optional[str] = None,
 ) -> None:
     """Refuse a completion that would leave the card with no evidence.
 
@@ -2790,6 +2827,10 @@ def _gate_empty_completion(
     if _substantive_text(result) or _substantive_text(summary) or _substantive_text(stored):
         return
     with write_txn(conn):
+        if expected_claim_lock is not None and not _expected_live_worker_claim(
+            conn, task_id, expected_run_id, expected_claim_lock,
+        ):
+            raise ValueError("worker claim is no longer current")
         _append_event(
             conn, task_id, "completion_blocked_empty_result",
             {
@@ -3198,6 +3239,8 @@ def block_task(
             sql += " AND current_run_id = ?"
             params = (*params, int(expected_run_id))
         if expected_claim_lock is not None:
+            if not _expected_live_worker_claim(conn, task_id, expected_run_id, expected_claim_lock):
+                return False
             sql += " AND status = 'running' AND claim_lock = ?"
             params = (*params, expected_claim_lock)
         if conn.execute(sql, params).rowcount != 1:
@@ -3322,6 +3365,10 @@ def request_review(
     staged_copies: list[Path] = []
     try:
         with write_txn(conn):
+            if expected_claim_lock is not None and not _expected_live_worker_claim(
+                conn, task_id, expected_run_id, expected_claim_lock,
+            ):
+                return _ret(False, "worker claim is no longer current")
             if not _parents_satisfied(conn, task_id):
                 return _ret(False, "parent dependencies are not satisfied")
             if wave2 is not None and not validate_wave2_handoff(conn, task_id, wave2):
@@ -3435,6 +3482,10 @@ def request_changes(
         return False, "reason is required"
 
     with write_txn(conn):
+        if expected_claim_lock is not None and not _expected_live_worker_claim(
+            conn, task_id, expected_run_id, expected_claim_lock,
+        ):
+            return False, "worker claim is no longer current"
         grant_receipt = _keg.validate_transition(
             conn, task_id, "request_changes", expected_run_id=expected_run_id,
         )
@@ -3906,11 +3957,15 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
 
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    expected_run_id: Optional[int] = None,
+    expected_run_id: Optional[int] = None, expected_claim_lock: Optional[str] = None,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable)
     until ``unblock_task`` re-gates it."""
     with write_txn(conn):
+        if expected_claim_lock is not None and not _expected_live_worker_claim(
+            conn, task_id, expected_run_id, expected_claim_lock,
+        ):
+            return False
         _keg.assert_no_grant_sibling_mutation(conn, task_id, "schedule_task")
         params: list[Any] = [task_id]
         sql = """

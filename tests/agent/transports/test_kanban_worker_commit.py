@@ -306,6 +306,33 @@ def _publication_args(workspace):
             'head':git(workspace, 'rev-parse', 'HEAD')}
 
 
+def test_revision_recovery_requires_previous_matching_push_and_remote_head(monkeypatch):
+    from agent.transports import kanban_worker_publish as publisher
+    from hermes_cli import kanban_pr_acceptance as acceptance, kanban_pr_acceptance_store as store
+
+    intent = {'repo': 'fixture/repo', 'base': 'main', 'branch': 'fixture/worker', 'head': 'b' * 40}
+    full_intent = {**intent, 'implementer': 'default'}
+    events = {('wave2_handoff', None): (10, {}), ('wave2_push_attempt', None): (12, intent),
+              ('wave2_publication_intent', 2): (11, full_intent),
+              ('wave2_publication_intent', 3): (13, full_intent)}
+    monkeypatch.setattr(store, '_wave2_event', lambda conn, task, kind, run_id=None: events.get((kind, run_id)))
+    class Conn:
+        def execute(self, *args):
+            return self
+        def fetchone(self):
+            return (2,)
+    conn = Conn()
+    assert publisher._prior_revision_push(conn, 'task', 3, intent) == 12
+    events[('wave2_push_attempt', None)] = (9, intent)
+    assert publisher._prior_revision_push(conn, 'task', 3, intent) is None
+    events[('wave2_push_attempt', None)] = (12, {**intent, 'head': 'c' * 40})
+    assert publisher._prior_revision_push(conn, 'task', 3, intent) is None
+    monkeypatch.setattr(acceptance, 'verify_publication', lambda *args, **kwargs: False)
+    with pytest.raises(ValueError, match='UNKNOWN'):
+        publisher._check_remote_before_push('fixture/repo', 'main', 'fixture/worker',
+            {'url': 'https://github.com/fixture/repo/pull/1', 'head': 'a' * 40}, 'default', {}, intent['head'])
+
+
 def test_publication_url_requires_a_canonical_github_repository():
     from agent.transports.kanban_worker_publish import _github_url
 
@@ -344,8 +371,10 @@ def test_publishes_one_draft_and_hands_off(fake_publication):
 
 
 @pytest.mark.platforms('macos')
-def test_review_revision_pushes_to_original_draft_once(fake_publication, monkeypatch):
+@pytest.mark.parametrize('lost_response', [False, True])
+def test_review_revision_pushes_to_original_draft_once(fake_publication, monkeypatch, lost_response):
     from agent.transports.kanban_publication_mcp import publication_intent
+    from agent.transports import kanban_worker_publish as publisher
     from hermes_cli.profiles import create_profile
 
     workspace, first, remote, _, count, _ = fake_publication
@@ -375,6 +404,23 @@ def test_review_revision_pushes_to_original_draft_once(fake_publication, monkeyp
     (workspace/'file.txt').write_text('revised\n')
     assert call(['file.txt'])['status'] == 'COMMITTED'
     revised = _publication_args(workspace)
+    if lost_response:
+        push = publisher._push_exact
+        def push_then_lose_response(*args):
+            push(*args)
+            raise ValueError('simulated lost push response')
+        monkeypatch.setattr(publisher, '_push_exact', push_then_lose_response)
+        assert 'error' in json.loads(publication_intent(**revised, attempt=True))
+        assert git(remote, 'rev-parse', 'refs/heads/fixture/worker') == revised['head']
+        with kbc.connect_closing() as conn:
+            conn.execute('UPDATE tasks SET claim_expires=1 WHERE id=?', (first.id,))
+            conn.commit()
+            assert kb.release_stale_claims(conn) == 1
+            second = kb.claim_task(conn, first.id, claimer='developer:recovery')
+            assert kbw.resolve_workspace(second, conn=conn) == workspace
+        monkeypatch.setenv('HERMES_KANBAN_RUN_ID', str(second.current_run_id))
+        monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', second.claim_lock)
+        monkeypatch.setattr(publisher, '_push_exact', lambda *args: pytest.fail('recovery repeated push'))
     result = json.loads(publication_intent(**revised, attempt=True))
     assert result == {'status':'PUBLISHED', 'published_pr':url, 'head_sha':revised['head']}
     assert git(remote, 'rev-parse', 'refs/heads/fixture/worker') == revised['head']

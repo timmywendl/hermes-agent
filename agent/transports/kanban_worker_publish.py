@@ -195,7 +195,8 @@ def _revision_handoff(conn, task_id, run_id, repo, base, branch):
     if not prior or not attempt or not store._valid_first_handoff(conn, task_id, attempt):
         return None
     data = prior[1]
-    if (data.get('run_id') == run_id or any(data.get(k) != v for k, v in
+    if (data.get('run_id') == run_id or not re.fullmatch(r'[0-9a-f]{40}', str(data.get('head') or ''))
+            or any(data.get(k) != v for k, v in
             {'base': base, 'branch': branch}.items()) or not isinstance(data.get('url'), str)
             or not data['url'].startswith(f'https://github.com/{repo}/pull/')):
         raise ValueError('previous review handoff differs from the revision target')
@@ -240,15 +241,44 @@ def _finish_revision(conn, task, admission, workspace, git_dir, state, source_pa
     return {"status": "PUBLISHED", "published_pr": revision['url'], "head_sha": intent['head']}
 
 
-def _check_remote_before_push(repo, base, branch, revision, assignee, env):
+def _prior_revision_push(conn, task_id, run_id, intent):
+    from hermes_cli import kanban_pr_acceptance_store as store
+
+    event = store._wave2_event(conn, task_id, 'wave2_push_attempt')
+    handoff = store._wave2_event(conn, task_id, 'wave2_handoff')
+    if not event or not handoff or event[0] <= handoff[0] or event[1] != intent:
+        return None
+    row = conn.execute('SELECT run_id FROM task_events WHERE id=? AND task_id=?', (event[0], task_id)).fetchone()
+    prior_intent = store._wave2_event(conn, task_id, 'wave2_publication_intent', row[0]) if row else None
+    current_intent = store._wave2_event(conn, task_id, 'wave2_publication_intent', run_id)
+    return event[0] if (row and row[0] != run_id and prior_intent
+                        and current_intent and prior_intent[1] == current_intent[1]
+                        and handoff[0] < prior_intent[0] < event[0]
+                        and all(prior_intent[1].get(k) == v for k, v in intent.items())) else None
+
+
+def _check_remote_before_push(repo, base, branch, revision, assignee, env, recovered_head=None):
     from hermes_cli import kanban_pr_acceptance as ghapi
 
     if revision:
         old = {"repo": repo, "base": base, "branch": branch, "head": revision['head']}
         if not ghapi.verify_publication(revision['url'], old, assignee=assignee, child_env=env):
+            if recovered_head:
+                recovered = {**old, 'head': recovered_head}
+                if ghapi.verify_publication(revision['url'], recovered, assignee=assignee, child_env=env):
+                    return True
             raise ValueError("existing Draft PR identity is UNKNOWN")
     elif not _no_conflicting_prs(repo, branch, env):
         raise ValueError("existing PR state is not clear before push")
+    return False
+
+
+def _record_push_or_recovery(conn, task_id, run_id, target, intent, recovered, prior_push):
+    from hermes_cli import kanban_db as kb
+
+    if recovered and _prior_revision_push(conn, task_id, run_id, intent) != prior_push:
+        raise ValueError("revision recovery evidence changed")
+    kb._append_event(conn, task_id, "wave2_push_attempt", {**target, "head": intent['head']}, run_id=run_id)
 
 
 def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base: str,
@@ -296,7 +326,10 @@ def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base:
         credentials, git, gh, profile = _profile_credentials(task.assignee, workspace)
         with tempfile.TemporaryDirectory(prefix="hermes-publish-home-", dir=profile) as child_home:
             env = _child_env(credentials, git, gh, child_home)
-            _check_remote_before_push(repo, base, branch, revision, task.assignee, env)
+            target_intent = {"repo": repo, "base": base, "branch": branch, "head": head}
+            prior_push = _prior_revision_push(conn, task_id, run_id, target_intent) if revision else None
+            recovered = _check_remote_before_push(repo, base, branch, revision, task.assignee, env,
+                                                  head if prior_push else None)
             with kb.write_txn(conn):
                 kbw._check_workspace_claim(conn, task)
                 kbw._verify_admitted_checkout(workspace, admission, initial=False)
@@ -310,7 +343,10 @@ def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base:
                 elif not _ordinary_developer_claim(conn, task_id, run_id, claim_lock):
                     raise ValueError("developer claim changed before publication")
                 target = _require_current_intent(conn, task_id, run_id, repo, base, branch, head, revision)
-                kb._append_event(conn, task_id, "wave2_push_attempt", {**target, "head": head}, run_id=run_id)
+                _record_push_or_recovery(conn, task_id, run_id, target, target_intent, recovered, prior_push)
+            if recovered:
+                return _finish_revision(conn, task, admission, workspace, git_dir, state, source_paths,
+                                        revision, target_intent, env)
             _push_exact(common, head, branch, url, git, gh, env)
             if revision:
                 intent = {"repo": repo, "base": base, "branch": branch, "head": head}

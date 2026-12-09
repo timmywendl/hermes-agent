@@ -83,6 +83,7 @@ def _reap_snapshotted(descendants: list[Any]) -> None:
 
 
 WORKER_POLICY_ENV = "_HERMES_KANBAN_WORKER_FILESYSTEM_POLICY"
+WORKER_CODEX_BIN_ENV = "_HERMES_KANBAN_WORKER_CODEX_BIN"
 
 
 def _require_unlinked_credential_file(path: Path) -> None:
@@ -96,7 +97,7 @@ def _require_unlinked_credential_file(path: Path) -> None:
         raise ValueError("worker credential file must be a single-link regular file")
 
 
-def worker_filesystem_permissions(cwd: str) -> dict[str, str]:
+def worker_filesystem_permissions(cwd: str, codex_bin: str = "codex") -> dict[str, str]:
     """Keep the worker's writable checkout away from its Board and profile."""
     from agent.secret_scope import load_env_file
     from hermes_cli.kanban_pr_acceptance import _gh_env
@@ -138,7 +139,7 @@ def worker_filesystem_permissions(cwd: str) -> dict[str, str]:
         for path in ("/Users", "/private", "/Volumes", "/opt", "/Applications", "/usr/local"):
             permissions[path] = "deny"
         permissions["/private/var/select"] = "read"
-        codex = shutil.which("codex")
+        codex = shutil.which(codex_bin)
         if not codex:
             raise ValueError("worker Codex executable is unavailable")
         permissions[str(Path(codex).absolute().parent)] = "read"
@@ -199,7 +200,7 @@ class CodexAppServerClient:
             # The managed worker needs its own interpreter and server, even when
             # the user's general Codex MCP configuration disables hermes-tools.
             trusted_root = str(Path(__file__).resolve().parents[2])
-            permissions = worker_filesystem_permissions(cwd or os.getcwd())
+            permissions = worker_filesystem_permissions(cwd or os.getcwd(), codex_bin)
             policy = json.dumps(permissions, sort_keys=True, separators=(",", ":"))
             python_args = (["-P"] if sys.version_info >= (3, 11) else []) + [
                 "-m", "agent.transports.hermes_tools_mcp_server",
@@ -215,6 +216,7 @@ class CodexAppServerClient:
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.PYTHONPATH={json.dumps(trusted_root)}',
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.HERMES_QUIET="1"',
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.HERMES_REDACT_SECRETS="1"',
+                "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{WORKER_CODEX_BIN_ENV}={json.dumps(codex_bin)}',
                 "-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{WORKER_POLICY_ENV}={json.dumps(policy)}',
             ]
             if os.environ.get("HERMES_HOME"):

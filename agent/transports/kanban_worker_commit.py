@@ -11,13 +11,13 @@ from pathlib import Path, PurePosixPath
 
 
 def _validate_worker_policy(workspace: Path) -> None:
-    from agent.transports.codex_app_server import WORKER_POLICY_ENV, worker_filesystem_permissions
+    from agent.transports.codex_app_server import WORKER_CODEX_BIN_ENV, WORKER_POLICY_ENV, worker_filesystem_permissions
 
     try:
         pinned = json.loads(os.environ.get(WORKER_POLICY_ENV, ""))
     except (TypeError, ValueError):
         raise ValueError("worker filesystem policy evidence is unavailable") from None
-    if pinned != worker_filesystem_permissions(str(workspace)):
+    if pinned != worker_filesystem_permissions(str(workspace), os.environ.get(WORKER_CODEX_BIN_ENV, "codex")):
         raise ValueError("worker filesystem policy differs from current Profile paths")
 
 

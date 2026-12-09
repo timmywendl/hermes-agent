@@ -187,7 +187,8 @@ def test_missing_worker_tool_stops_before_turn(tmp_path, monkeypatch):
                 root = str(Path(__file__).resolve().parents[3])
                 env = {'PYTHONPATH':root, DELEGATED_CHILD_ENV_MARKER:'',
                        'HERMES_QUIET':'1', 'HERMES_REDACT_SECRETS':'1'}
-                from agent.transports.codex_app_server import WORKER_POLICY_ENV, worker_filesystem_permissions
+                from agent.transports.codex_app_server import WORKER_CODEX_BIN_ENV, WORKER_POLICY_ENV, worker_filesystem_permissions
+                env[WORKER_CODEX_BIN_ENV] = 'codex'
                 env[WORKER_POLICY_ENV] = json.dumps(worker_filesystem_permissions(params['cwd']),
                                                    sort_keys=True, separators=(',', ':'))
                 env.update({key:os.environ[key] for key in (*KANBAN_ENV_KEYS, 'HERMES_KANBAN_DB',
@@ -225,6 +226,21 @@ def test_worker_rejects_writable_mcp_source(tmp_path, monkeypatch):
     session = CodexAppServerSession(cwd=str(trusted_root))
     with pytest.raises(CodexAppServerError, match='MCP source must be outside'):
         session.ensure_started()
+
+
+@pytest.mark.platforms('macos')
+def test_worker_policy_uses_configured_codex_binary(tmp_path, monkeypatch):
+    from agent.transports.codex_app_server import worker_filesystem_permissions
+
+    home, workspace, binary_dir = tmp_path/'home', tmp_path/'workspace', tmp_path/'bin'
+    home.mkdir(); workspace.mkdir(); binary_dir.mkdir()
+    binary = binary_dir/'custom-codex'
+    binary.write_text('#!/bin/sh\nexit 0\n'); binary.chmod(0o755)
+    monkeypatch.setenv('HOME', str(home)); monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(home/'kanban.db'))
+    monkeypatch.setenv('PATH', '/usr/bin:/bin')
+    policy = worker_filesystem_permissions(str(workspace), str(binary))
+    assert policy[str(binary_dir.resolve())] == 'read'
 
 
 def test_worker_rejects_profile_inside_workspace_before_spawn(tmp_path, monkeypatch):

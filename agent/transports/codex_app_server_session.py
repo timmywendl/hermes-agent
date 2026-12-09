@@ -279,7 +279,7 @@ class CodexAppServerSession:
             if Path(__file__).resolve().parents[2].is_relative_to(workspace):
                 raise CodexAppServerError(code=-32000, message="worker MCP source must be outside the writable workspace")
             try:
-                permissions = worker_filesystem_permissions(self._cwd)
+                permissions = worker_filesystem_permissions(self._cwd, self._codex_bin)
             except (KeyError, OSError, ValueError) as exc:
                 raise CodexAppServerError(code=-32000, message=f"worker isolation unavailable: {exc}") from exc
             if self._thread_id is not None and permissions != self._worker_permissions:
@@ -340,12 +340,13 @@ class CodexAppServerSession:
     def _isolate_worker_mcp_config(self) -> None:
         """Disable configured third-party MCP servers before creating the worker thread."""
         from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
-        from agent.transports.codex_app_server import WORKER_POLICY_ENV, worker_filesystem_permissions
+        from agent.transports.codex_app_server import WORKER_CODEX_BIN_ENV, WORKER_POLICY_ENV, worker_filesystem_permissions
 
         root = str(Path(__file__).resolve().parents[2])
         expected_env = {"PYTHONPATH": root, DELEGATED_CHILD_ENV_MARKER: "", "HERMES_QUIET": "1",
                         "HERMES_REDACT_SECRETS": "1",
-                        WORKER_POLICY_ENV: json.dumps(worker_filesystem_permissions(self._cwd),
+                        WORKER_CODEX_BIN_ENV: self._codex_bin,
+                        WORKER_POLICY_ENV: json.dumps(worker_filesystem_permissions(self._cwd, self._codex_bin),
                                                       sort_keys=True, separators=(",", ":"))}
         for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
             if key in os.environ:
@@ -370,7 +371,7 @@ class CodexAppServerSession:
             if not isinstance(profile, dict):
                 raise ValueError("worker permission profile is unavailable")
             filesystem = profile.get("filesystem")
-            expected = {**worker_filesystem_permissions(self._cwd), "glob_scan_max_depth": None}
+            expected = {**worker_filesystem_permissions(self._cwd, self._codex_bin), "glob_scan_max_depth": None}
             if (profile.get("extends") != ":read-only" or profile.get("workspace_roots") is not None
                     or profile.get("network") is not None or filesystem != expected):
                 raise ValueError("worker permission profile differs from the restricted configuration")

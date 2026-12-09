@@ -192,6 +192,32 @@ def test_real_stdio_inventory_keeps_worker_lifecycle_scoped(tmp_path, monkeypatc
     assert not {'kanban_heartbeat', 'kanban_request_review', 'kanban_publication_intent', 'kanban_commit'} & interactive.keys()
 
 
+def test_worker_comment_allows_sibling_only_with_current_claim(tmp_path, monkeypatch):
+    import json
+    from agent.transports.hermes_tools_mcp_server import _worker_comment
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_dispatch as dispatch
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(tmp_path/'board.db'))
+    monkeypatch.setenv('HERMES_KANBAN_BOARD', 'default')
+    monkeypatch.setattr(dispatch, 'BOARD_EXECUTION_ENABLED', True)
+    kb.init_db()
+    with kbc.connect_closing() as conn:
+        own = kb.create_task(conn, title='worker', assignee='default')
+        sibling = kb.create_task(conn, title='recipient')
+        task = kb.claim_task(conn, own, claimer='worker:fixture')
+    monkeypatch.setenv('HERMES_KANBAN_TASK', own)
+    monkeypatch.setenv('HERMES_KANBAN_RUN_ID', str(task.current_run_id))
+    monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', task.claim_lock)
+    assert json.loads(_worker_comment({'task_id': sibling, 'body': 'handoff'}))['task_id'] == sibling
+    monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', 'stale')
+    with pytest.raises(ValueError, match='claim'):
+        _worker_comment({'task_id': sibling, 'body': 'stale handoff'})
+    with kbc.connect_closing() as conn:
+        assert [item.body for item in kb.list_comments(conn, sibling)] == ['handoff']
+
+
 @pytest.mark.parametrize(('drift', 'text_expiry'), [
     ('expired', False), ('expired', True), ('lock', False), ('run', False),
 ])

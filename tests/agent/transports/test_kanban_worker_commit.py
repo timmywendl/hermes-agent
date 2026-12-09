@@ -551,6 +551,10 @@ def test_lost_create_response_is_unknown_and_never_retried(fake_publication, tmp
     monkeypatch.setattr(publisher, '_create_draft', lambda *args: pytest.fail('recovery repeated PR creation'))
     recovered = json.loads(publication_intent(**args, attempt=True))
     assert recovered == {'status': 'PUBLISHED', 'published_pr': receipt['pr_url'], 'head_sha': args['head']}
+    (workspace/'file.txt').write_text('undelivered change\n')
+    assert 'error' in call(['file.txt'])
+    assert git(workspace, 'rev-parse', 'HEAD') == args['head']
+    git(workspace, 'checkout', '--', 'file.txt')
     from hermes_cli.profiles import create_profile
     create_profile('reviewer', no_alias=True)
     with kbc.connect_closing() as conn:
@@ -661,7 +665,7 @@ def test_push_failure_is_unknown_and_never_retried(fake_publication, tmp_path, m
 
 
 @pytest.mark.platforms('macos')
-def test_lost_push_response_is_unknown_and_never_retried(fake_publication, tmp_path, monkeypatch):
+def test_lost_push_response_recovers_in_later_run_without_repeating_push(fake_publication, tmp_path, monkeypatch):
     from agent.transports import kanban_worker_publish as publisher
     from agent.transports.kanban_publication_mcp import publication_intent
 

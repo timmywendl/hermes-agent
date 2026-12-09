@@ -15,7 +15,8 @@ def publication_intent(repo: str, base: str, branch: str, head: str, attempt: bo
     This is the App Server equivalent of ``hermes kanban publication-intent``.
     It does not grant publication authority beyond the existing task protocol.
     The attempt performs a bounded push, reserves and creates one Draft PR.
-    Any lost or refused response is UNKNOWN: stop and ask an operator to reconcile.
+    An UNKNOWN response requires this Run to stop. An operator may reconcile;
+    a later Run can recover only when the prior intent and remote evidence match.
     This worker interface never provides the operator-only reconcile operation.
     """
     from agent.delegation_context import is_dispatcher_owned_worker_context

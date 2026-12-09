@@ -329,6 +329,10 @@ def _readback_initial(conn, task, admission, workspace, git_dir, state, source_p
         kbw._check_workspace_claim(conn, task)
         if _prior_initial_attempt(conn, task.id, task.current_run_id, intent) != attempt_id:
             raise ValueError("original publication recovery evidence changed")
+        if not conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='wave2_publication_recovered'",
+                            (task.id, task.current_run_id)).fetchone():
+            kb._append_event(conn, task.id, 'wave2_publication_recovered',
+                             {**intent, 'attempt_id': attempt_id, 'url': matched}, run_id=task.current_run_id)
     return _finish_revision(conn, task, admission, workspace, git_dir, state, source_paths,
                             {'url': matched}, intent, env)
 
@@ -359,7 +363,7 @@ def _reserve_creation(conn, task, admission, workspace, git_dir, state, source_p
 
 def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base: str,
                     branch: str, head: str) -> dict:
-    """Push and create once; any uncertain result requires operator reconciliation."""
+    """Publish once; a later Run may recover only exact, verified prior effects."""
     from agent.transports.kanban_worker_commit import (
         _ordinary_developer_claim, _reject_git_includes, _reject_replacement_refs,
         _validate_git_environment, _validate_worker_policy,

@@ -172,7 +172,7 @@ def _commit_locked(conn, task, admission, paths, message, author_name, author_em
     with kb.write_txn(conn):
         kbw._check_workspace_claim(conn, task)
         if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind IN "
-                        "('wave2_push_attempt','wave2_publication_attempt')",
+                        "('wave2_push_attempt','wave2_publication_attempt','wave2_publication_recovered')",
                         (task.id, task.current_run_id)).fetchone():
             raise ValueError("commit is unavailable after publication has started")
         kbw._verify_admitted_checkout(workspace, admission, initial=False)

@@ -203,25 +203,63 @@ def _revision_handoff(conn, task_id, run_id, repo, base, branch):
     return data
 
 
-def _require_unspent_push(conn, task_id, run_id, revision):
+def _require_unspent_push(conn, task_id, run_id, revision, initial_recovery=None):
     if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='wave2_push_attempt'",
                     (task_id, run_id)).fetchone() or (revision is None and conn.execute(
                     "SELECT 1 FROM task_events WHERE task_id=? AND kind IN "
-                    "('wave2_push_attempt','wave2_publication_attempt')", (task_id,)).fetchone()):
+                    "('wave2_push_attempt','wave2_publication_attempt')", (task_id,)).fetchone()
+                    and initial_recovery is None):
         raise ValueError("publication was already attempted; operator reconciliation is required")
 
 
-def _require_current_intent(conn, task_id, run_id, repo, base, branch, head, revision):
+def _require_current_intent(conn, task_id, run_id, repo, base, branch, head, revision, initial_recovery=None):
     from hermes_cli import kanban_pr_acceptance_store as store
 
     target = {"repo": repo, "base": base, "branch": branch}
     intent = store._wave2_event(conn, task_id, "wave2_publication_intent", run_id)
-    _require_unspent_push(conn, task_id, run_id, revision)
+    _require_unspent_push(conn, task_id, run_id, revision, initial_recovery)
     if (store._authorized_publication_target(conn, task_id) != target or not intent
             or any(intent[1].get(k) != v for k, v in {**target, "head": head}.items())
             or _revision_handoff(conn, task_id, run_id, repo, base, branch) != revision):
         raise ValueError("publication intent differs or the one-shot attempt is already spent")
     return target
+
+
+def _prior_initial_push(conn, task_id, run_id, intent):
+    """Recognize one prior push when no PR creation has ever been reserved."""
+    from hermes_cli import kanban_pr_acceptance_store as store
+
+    rows = conn.execute("SELECT id,run_id FROM task_events WHERE task_id=? AND kind='wave2_push_attempt'",
+                        (task_id,)).fetchall()
+    if (len(rows) != 1 or rows[0][1] == run_id or conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND kind='wave2_publication_attempt'", (task_id,)).fetchone()):
+        return None
+    event = store._wave2_event(conn, task_id, 'wave2_push_attempt')
+    prior = store._wave2_event(conn, task_id, 'wave2_publication_intent', rows[0][1])
+    current = store._wave2_event(conn, task_id, 'wave2_publication_intent', run_id)
+    if (event and event[1] == intent and prior and current and prior[0] < event[0]
+            and prior[1] == current[1] and all(prior[1].get(k) == v for k, v in intent.items())):
+        return event[0]
+    return None
+
+
+def _prior_initial_attempt(conn, task_id, run_id, intent):
+    """Recognize a spent create reservation with an identical new Run intent."""
+    from hermes_cli import kanban_pr_acceptance_store as store
+
+    rows = conn.execute("SELECT id,run_id FROM task_events WHERE task_id=? AND kind='wave2_publication_attempt'",
+                        (task_id,)).fetchall()
+    if (len(rows) != 1 or rows[0][1] == run_id or conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND kind='wave2_handoff'", (task_id,)).fetchone()):
+        return None
+    attempt = store._wave2_event(conn, task_id, 'wave2_publication_attempt')
+    previous = store._wave2_event(conn, task_id, 'wave2_publication_intent', rows[0][1])
+    current = store._wave2_event(conn, task_id, 'wave2_publication_intent', run_id)
+    if (attempt and previous and current and previous[0] < attempt[0]
+            and previous[1] == attempt[1] == current[1]
+            and all(current[1].get(k) == v for k, v in intent.items())):
+        return attempt[0]
+    return None
 
 
 def _finish_revision(conn, task, admission, workspace, git_dir, state, source_paths, revision, intent, env):
@@ -281,6 +319,44 @@ def _record_push_or_recovery(conn, task_id, run_id, target, intent, recovered, p
     kb._append_event(conn, task_id, "wave2_push_attempt", {**target, "head": intent['head']}, run_id=run_id)
 
 
+def _readback_initial(conn, task, admission, workspace, git_dir, state, source_paths, intent, attempt_id, env):
+    from hermes_cli import kanban_db as kb, kanban_db_workspace as kbw, kanban_pr_acceptance as ghapi
+
+    matched = ghapi.reconcile_publication(**intent, assignee=task.assignee, child_env=env)
+    if not matched:
+        raise ValueError("original Draft PR identity is UNKNOWN")
+    with kb.write_txn(conn):
+        kbw._check_workspace_claim(conn, task)
+        if _prior_initial_attempt(conn, task.id, task.current_run_id, intent) != attempt_id:
+            raise ValueError("original publication recovery evidence changed")
+    return _finish_revision(conn, task, admission, workspace, git_dir, state, source_paths,
+                            {'url': matched}, intent, env)
+
+
+def _reserve_creation(conn, task, admission, workspace, git_dir, state, source_paths, intent, initial_recovery):
+    from agent.transports.kanban_worker_commit import _ordinary_developer_claim
+    from hermes_cli import kanban_db as kb, kanban_db_workspace as kbw, kanban_execution_grant as keg
+    from hermes_cli import kanban_pr_acceptance_store as store
+
+    with kb.write_txn(conn):
+        kbw._check_workspace_claim(conn, task)
+        kbw._verify_admitted_checkout(workspace, admission, initial=False)
+        _require_clean_head(workspace, git_dir, intent['branch'], intent['head'])
+        if keg._transition_state(conn, task.id, 'worker_publication', expected_run_id=task.current_run_id) != state:
+            raise ValueError('authority changed before PR reservation')
+        if state is not None:
+            keg._revalidate_source_boundary(conn, state[1], source_paths)
+        elif not _ordinary_developer_claim(conn, task.id, task.current_run_id, task.claim_lock):
+            raise ValueError('developer claim changed before PR reservation')
+        if initial_recovery is not None:
+            if _prior_initial_push(conn, task.id, task.current_run_id, intent) != initial_recovery:
+                raise ValueError('initial push recovery evidence changed before PR reservation')
+            kb._append_event(conn, task.id, 'wave2_push_recovered', intent, run_id=task.current_run_id)
+        if not store.record_publication_intent(conn, task.id, run_id=task.current_run_id, claim_lock=task.claim_lock,
+                                               **intent, attempt=True, _allow_nested=True):
+            raise ValueError('one-shot PR creation reservation was refused')
+
+
 def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base: str,
                     branch: str, head: str) -> dict:
     """Push and create once; any uncertain result requires operator reconciliation."""
@@ -303,7 +379,11 @@ def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base:
             raise ValueError("publication requires the exact assigned Task, Run and Claim")
         _require_pr_title(task.title)
         revision = _revision_handoff(conn, task_id, run_id, repo, base, branch)
-        _require_unspent_push(conn, task_id, run_id, revision)
+        target_intent = {"repo": repo, "base": base, "branch": branch, "head": head}
+        initial_recovery = _prior_initial_push(conn, task_id, run_id, target_intent) if revision is None else None
+        prior_attempt = _prior_initial_attempt(conn, task_id, run_id, target_intent) if revision is None else None
+        if prior_attempt is None:
+            _require_unspent_push(conn, task_id, run_id, revision, initial_recovery)
         admission = kbw._created_workspace_admission(conn, task_id)
         binding = kbw._read_workspace_binding(conn, task)
         if (not admission or not binding or binding.get("admission") != admission
@@ -326,7 +406,9 @@ def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base:
         credentials, git, gh, profile = _profile_credentials(task.assignee, workspace)
         with tempfile.TemporaryDirectory(prefix="hermes-publish-home-", dir=profile) as child_home:
             env = _child_env(credentials, git, gh, child_home)
-            target_intent = {"repo": repo, "base": base, "branch": branch, "head": head}
+            if prior_attempt is not None:
+                return _readback_initial(conn, task, admission, workspace, git_dir, state, source_paths,
+                                         target_intent, prior_attempt, env)
             prior_push = _prior_revision_push(conn, task_id, run_id, target_intent) if revision else None
             recovered = _check_remote_before_push(repo, base, branch, revision, task.assignee, env,
                                                   head if prior_push else None)
@@ -342,31 +424,25 @@ def publish_claimed(task_id: str, run_id: int, claim_lock: str, repo: str, base:
                     keg._revalidate_source_boundary(conn, state[1], source_paths)
                 elif not _ordinary_developer_claim(conn, task_id, run_id, claim_lock):
                     raise ValueError("developer claim changed before publication")
-                target = _require_current_intent(conn, task_id, run_id, repo, base, branch, head, revision)
-                _record_push_or_recovery(conn, task_id, run_id, target, target_intent, recovered, prior_push)
+                target = _require_current_intent(conn, task_id, run_id, repo, base, branch, head, revision,
+                                                 initial_recovery)
+                if initial_recovery is None:
+                    _record_push_or_recovery(conn, task_id, run_id, target, target_intent, recovered, prior_push)
+                elif _prior_initial_push(conn, task_id, run_id, target_intent) != initial_recovery:
+                    raise ValueError("initial push recovery evidence changed")
             if recovered:
                 return _finish_revision(conn, task, admission, workspace, git_dir, state, source_paths,
                                         revision, target_intent, env)
-            _push_exact(common, head, branch, url, git, gh, env)
+            if initial_recovery is None:
+                _push_exact(common, head, branch, url, git, gh, env)
             if revision:
                 intent = {"repo": repo, "base": base, "branch": branch, "head": head}
                 return _finish_revision(conn, task, admission, workspace, git_dir, state, source_paths,
                                         revision, intent, env)
             if not ghapi.publication_ready(repo, base, branch, head, assignee=task.assignee, child_env=env):
                 raise ValueError("pushed ref or existing PR state is UNKNOWN")
-            with kb.write_txn(conn):
-                kbw._check_workspace_claim(conn, task)
-                kbw._verify_admitted_checkout(workspace, admission, initial=False)
-                _require_clean_head(workspace, git_dir, branch, head)
-                if keg._transition_state(conn, task_id, "worker_publication", expected_run_id=run_id) != state:
-                    raise ValueError("authority changed before PR reservation")
-                if state is not None:
-                    keg._revalidate_source_boundary(conn, state[1], source_paths)
-                elif not _ordinary_developer_claim(conn, task_id, run_id, claim_lock):
-                    raise ValueError("developer claim changed before PR reservation")
-                if not store.record_publication_intent(conn, task_id, run_id=run_id, claim_lock=claim_lock,
-                        repo=repo, base=base, branch=branch, head=head, attempt=True, _allow_nested=True):
-                    raise ValueError("one-shot PR creation reservation was refused")
+            _reserve_creation(conn, task, admission, workspace, git_dir, state, source_paths,
+                              target_intent, initial_recovery)
             pr_url = _create_draft(repo, base, branch, task.title, gh, env)
             intent = {"repo": repo, "base": base, "branch": branch, "head": head}
             if not ghapi.verify_publication(pr_url, intent, assignee=task.assignee, child_env=env):

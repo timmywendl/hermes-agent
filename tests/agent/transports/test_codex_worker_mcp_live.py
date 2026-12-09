@@ -61,6 +61,7 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
             workspace_kind='worktree', workspace_path=str(workspace), branch_name='topic')
         task = kb.claim_task(conn, task_id, claimer='test:claim')
         assert task
+        sibling = kb.create_task(conn, title='handoff recipient', assignee='reviewer')
     monkeypatch.setenv('HERMES_KANBAN_TASK', task_id)
     monkeypatch.setenv('HERMES_KANBAN_RUN_ID', str(task.current_run_id))
     monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', task.claim_lock)
@@ -144,6 +145,9 @@ def test_live_codex_worker_publication_and_handoff(tmp_path, monkeypatch):
                 monkeypatch.setenv(key, correct)
         assert 'error' not in call('kanban_heartbeat', {'note':'alive'})
         assert 'error' not in call('kanban_comment', {'task_id':task_id, 'body':'test note'})
+        assert 'error' not in call('kanban_comment', {'task_id':sibling, 'body':'cross-task handoff'})
+        with kbc.connect_closing() as conn:
+            assert kb.list_comments(conn, sibling)[0].body == 'cross-task handoff'
         args={'repo':'acme/repo','base':'main','branch':'topic','head':head}
         early = call('kanban_request_review', {'summary':'early', 'reviewer':'reviewer',
             'metadata':{'published_pr':'https://github.com/acme/repo/pull/1','head_sha':head}})

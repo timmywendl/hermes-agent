@@ -524,6 +524,9 @@ def test_lost_create_response_is_unknown_and_never_retried(fake_publication, tmp
     receipt = json.loads(capsys.readouterr().out)
     assert receipt['status'] == 'MATCHED_READ_ONLY' and receipt['pr_url'] == 'https://github.com/fixture/repo/pull/1'
     assert count.read_text() == '1'
+    monkeypatch.setattr(cli, '_publication_recovery_grant', lambda path: {'work_item': {'enabled': True, 'root_id': 'other'}})
+    assert cli.kanban_command(parser.parse_args(argv)) == 0
+    assert json.loads(capsys.readouterr().out)['pr_url'] == receipt['pr_url']
     wrong = argv.copy(); wrong[wrong.index('--head') + 1] = 'a' * 40
     assert cli.kanban_command(parser.parse_args(wrong)) == 1
     from hermes_cli import kanban_pr_acceptance as acceptance
@@ -534,11 +537,25 @@ def test_lost_create_response_is_unknown_and_never_retried(fake_publication, tmp
     monkeypatch.setattr(acceptance, '_api', ambiguous)
     assert cli.kanban_command(parser.parse_args(argv)) == 1
     monkeypatch.setattr(acceptance, '_api', api)
+    from agent.transports import kanban_worker_publish as publisher
+    with kbc.connect_closing() as conn:
+        conn.execute('UPDATE tasks SET claim_expires=1 WHERE id=?', (task.id,))
+        conn.commit()
+        assert kb.release_stale_claims(conn) == 1
+        recovery = kb.claim_task(conn, task.id, claimer='developer:recover-created-pr')
+        assert kbw.resolve_workspace(recovery, conn=conn) == workspace
+    monkeypatch.setenv('HERMES_KANBAN_TASK', task.id)
+    monkeypatch.setenv('HERMES_KANBAN_RUN_ID', str(recovery.current_run_id))
+    monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', recovery.claim_lock)
+    monkeypatch.setattr(publisher, '_push_exact', lambda *args: pytest.fail('recovery repeated push'))
+    monkeypatch.setattr(publisher, '_create_draft', lambda *args: pytest.fail('recovery repeated PR creation'))
+    recovered = json.loads(publication_intent(**args, attempt=True))
+    assert recovered == {'status': 'PUBLISHED', 'published_pr': receipt['pr_url'], 'head_sha': args['head']}
     from hermes_cli.profiles import create_profile
     create_profile('reviewer', no_alias=True)
     with kbc.connect_closing() as conn:
-        assert kb.request_review(conn, task.id, reviewer='reviewer', expected_run_id=task.current_run_id,
-            expected_claim_lock=task.claim_lock,
+        assert kb.request_review(conn, task.id, reviewer='reviewer', expected_run_id=recovery.current_run_id,
+            expected_claim_lock=recovery.claim_lock,
             metadata={'published_pr':receipt['pr_url'], 'head_sha':args['head']})
 
 
@@ -642,6 +659,7 @@ def test_push_failure_is_unknown_and_never_retried(fake_publication, tmp_path, m
                             (task.id,)).fetchone()[0] == 0
 
 
+
 @pytest.mark.platforms('macos')
 def test_lost_push_response_is_unknown_and_never_retried(fake_publication, tmp_path, monkeypatch):
     from agent.transports import kanban_worker_publish as publisher
@@ -670,6 +688,30 @@ def test_lost_push_response_is_unknown_and_never_retried(fake_publication, tmp_p
         assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='wave2_publication_attempt'",
                             (task.id,)).fetchone()[0] == 0
 
+
+    # A later Run may read back the exact pushed ref, but must never repeat the push.
+    with kbc.connect_closing() as conn:
+        conn.execute('UPDATE tasks SET claim_expires=1 WHERE id=?', (task.id,))
+        conn.commit()
+        assert kb.release_stale_claims(conn) == 1
+        recovery = kb.claim_task(conn, task.id, claimer='developer:recovery')
+        assert kbw.resolve_workspace(recovery, conn=conn) == workspace
+    monkeypatch.setenv('HERMES_KANBAN_RUN_ID', str(recovery.current_run_id))
+    monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', recovery.claim_lock)
+    monkeypatch.setattr(publisher, '_push_exact', lambda *args: pytest.fail('recovery repeated push'))
+    git(remote, 'update-ref', 'refs/heads/fixture/worker', git(workspace, 'rev-parse', 'HEAD^'))
+    assert 'UNKNOWN' in json.loads(publication_intent(**args, attempt=True))['error']
+    assert not count.exists()
+    git(remote, 'update-ref', 'refs/heads/fixture/worker', args['head'])
+    published = json.loads(publication_intent(**args, attempt=True))
+    assert published['status'] == 'PUBLISHED' and published['head_sha'] == args['head']
+    assert count.read_text() == '1'
+    assert 'error' in json.loads(publication_intent(**args, attempt=True))
+    with kbc.connect_closing() as conn:
+        assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='wave2_push_attempt'",
+                            (task.id,)).fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='wave2_publication_attempt'",
+                            (task.id,)).fetchone()[0] == 1
 
 @pytest.mark.platforms('macos')
 def test_push_never_force_updates_an_unrelated_remote_head(fake_publication, tmp_path):

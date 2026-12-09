@@ -242,18 +242,20 @@ def publication_ready(repo: str, base: str, branch: str, head: str, *, assignee:
         return False
 
 
-def reconcile_publication(repo: str, base: str, branch: str, head: str, *, assignee: str | None) -> str | None:
+def reconcile_publication(repo: str, base: str, branch: str, head: str, *, assignee: str | None,
+                          child_env: dict[str, str] | None = None) -> str | None:
     """Read back one exact Draft PR after a spent attempt; ambiguity stays unknown."""
     if not _REPO.fullmatch(repo):
         return None
     try:
         home = _assignee_profile_home(assignee)
-        ref = _api(f'repos/{repo}/git/ref/heads/{quote(branch, safe="")}', profile_home=home)
+        kwargs = {} if child_env is None else {'child_env': child_env}
+        ref = _api(f'repos/{repo}/git/ref/heads/{quote(branch, safe="")}', profile_home=home, **kwargs)
         if ref['object']['sha'] != head:
             return None
         owner = repo.split('/')[0]
         pages = _api(f'repos/{repo}/pulls?state=all&head={quote(owner + ":" + branch, safe="")}&per_page=100',
-                     paginate=True, profile_home=home)
+                     paginate=True, profile_home=home, **kwargs)
         if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
             return None
         prs = [pr for page in pages for pr in page]

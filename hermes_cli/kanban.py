@@ -1138,18 +1138,18 @@ def _cmd_publication_intent(args: argparse.Namespace) -> int:
             with contextlib.closing(connect_tracked(path.as_uri() + '?mode=ro', connect_fn=sqlite3.connect,
                                                     uri=True, isolation_level=None)) as conn:
                 def read_snapshot():
-                    return (publication_recovery_snapshot(conn, args.task_id, grant) if grant is not None
-                            else ordinary_publication_recovery_snapshot(conn, args.task_id))
-                snapshot = read_snapshot()
+                    granted = publication_recovery_snapshot(conn, args.task_id, grant) if grant is not None else None
+                    return (granted, True) if granted else (ordinary_publication_recovery_snapshot(conn, args.task_id), False)
+                snapshot, granted = read_snapshot()
                 if not snapshot or snapshot[2] != {'repo': args.repo, 'base': args.base, 'branch': args.branch} or snapshot[3] != args.head:
                     return _err("publication UNKNOWN; do not create another PR")
                 _, original_run, target, head, profile, contract, intent_id, attempt_id = snapshot
-                # Recovery is the granted operator's GitHub read, not the old
-                # Worker's credential context or an adoption of its authority.
-                url = reconcile_publication(**target, head=head, assignee=profile if grant is None else None)
+                # This read never adopts the old Worker's authority. Ordinary
+                # recovery reads using its original assignee's Profile.
+                url = reconcile_publication(**target, head=head, assignee=None if granted else profile)
                 if (not url or (contract != target['repo'] and contract != url)
                         or _publication_recovery_grant(path) != grant
-                        or read_snapshot() != snapshot):
+                        or read_snapshot() != (snapshot, granted)):
                     return _err("publication UNKNOWN; do not create another PR")
         except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError):
             return _err("publication UNKNOWN; do not create another PR")

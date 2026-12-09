@@ -80,7 +80,7 @@ _ORCHESTRATOR_KANBAN_TOOLS = frozenset({
 })
 
 
-def _worker_call_guard(args: dict[str, Any], *, conn=None) -> str:
+def _worker_call_guard(args: dict[str, Any], *, conn=None, allow_comment_target=False) -> str:
     """Check current native claim before each MCP operation, including reads."""
     import sqlite3
     import time
@@ -94,7 +94,8 @@ def _worker_call_guard(args: dict[str, Any], *, conn=None) -> str:
         run_id = int(os.environ.get("HERMES_KANBAN_RUN_ID", ""))
     except ValueError:
         run_id = 0
-    if not task_id or not lock or run_id < 1 or args.get("task_id", task_id) != task_id:
+    if (not task_id or not lock or run_id < 1
+            or (not allow_comment_target and args.get("task_id", task_id) != task_id)):
         raise ValueError("worker MCP operation requires its exact Task, Run and Claim")
     if args.get("board") not in (None, os.environ.get("HERMES_KANBAN_BOARD")):
         raise ValueError("worker MCP operation cannot select another Board")
@@ -127,7 +128,8 @@ def _worker_comment(args: dict[str, Any]) -> str:
 
     body = _redact(_require_text(args, "body"))
     with kbc.connect_closing() as conn, kb.write_txn(conn):
-        task_id = _worker_call_guard(args, conn=conn)
+        own_task = _worker_call_guard(args, conn=conn, allow_comment_target=True)
+        task_id = args.get("task_id") or own_task
         comment_id = kb.add_comment(conn, task_id, author=_persisted_identity(), body=body)
     return json.dumps({"task_id": task_id, "comment_id": comment_id})
 

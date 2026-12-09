@@ -319,10 +319,14 @@ def prepare_wave2_handoff(conn, task_id, run_id, metadata, reviewer, expected_cl
     if attempt_run is None:
         return False
     if previous is None:
-        # The first observed PR must come from the exact reserved attempt, not
-        # a later Run or a different commit on the same branch.
-        if attempt_run[0] != run_id or attempt[1] != data:
+        original = _wave2_event(conn, task_id, 'wave2_publication_intent', attempt_run[0])
+        if not original or original[1] != attempt[1] or attempt[1] != data:
             return False
+        if attempt_run[0] != run_id:
+            from hermes_cli.kanban_pr_acceptance import reconcile_publication
+            if reconcile_publication(**{k: data[k] for k in ('repo', 'base', 'branch', 'head')},
+                                     assignee=row[4]) != url:
+                return False
     elif not _valid_first_handoff(conn, task_id, attempt):
         return False
     from hermes_cli.kanban_pr_acceptance import verify_publication
@@ -339,7 +343,7 @@ def _valid_first_handoff(conn, task_id, attempt):
     import json
     row = conn.execute("SELECT run_id,payload FROM task_events WHERE task_id=? AND kind='wave2_handoff' ORDER BY id LIMIT 1", (task_id,)).fetchone()
     attempt_row = conn.execute('SELECT run_id FROM task_events WHERE task_id=? AND id=?', (task_id, attempt[0])).fetchone()
-    if row is None or attempt_row is None or row[0] != attempt_row[0]:
+    if row is None or attempt_row is None:
         return False
     try:
         value = json.loads(row[1])
@@ -348,12 +352,13 @@ def _valid_first_handoff(conn, task_id, attempt):
     if not isinstance(value, dict):
         return False
     intent = _wave2_event(conn, task_id, 'wave2_publication_intent', row[0])
+    original = _wave2_event(conn, task_id, 'wave2_publication_intent', attempt_row[0])
     url = value.get('url')
     match = _PR.fullmatch(url) if isinstance(url, str) else None
-    return bool(match and match[1] == attempt[1].get('repo') and intent
+    return bool(match and match[1] == attempt[1].get('repo') and intent and original
                 and value.get('run_id') == row[0] and value.get('intent_id') == intent[0]
                 and value.get('attempt_id') == attempt[0] and value.get('previous_handoff_id') is None
-                and intent[1] == attempt[1] and value.get('head') == attempt[1].get('head')
+                and intent[1] == attempt[1] == original[1] and value.get('head') == attempt[1].get('head')
                 and all(value.get(k) == attempt[1].get(k) for k in ('base', 'branch')))
 
 
@@ -377,7 +382,8 @@ def validate_wave2_handoff(conn, task_id, handoff):
         return False
     if previous is None:
         attempt_run = conn.execute('SELECT run_id FROM task_events WHERE id=? AND task_id=?', (attempt[0], task_id)).fetchone()
-        if not attempt_run or attempt_run[0] != handoff['run_id'] or attempt[1] != intent[1]:
+        original = _wave2_event(conn, task_id, 'wave2_publication_intent', attempt_run[0]) if attempt_run else None
+        if not original or original[1] != attempt[1] or attempt[1] != intent[1]:
             return False
     return True
 

@@ -349,7 +349,7 @@ def _committed_admission_receipt(authority, committed, payload):
         raise RuntimeStoreError("unknown_execution") from exc
 
 
-def _bind_owner_admission(conn, params, session_id, request_id, admission_id):
+def _bind_owner_admission(conn, params, session_id, request_id, admission_id, *, allow_completed_ordinary=False):
     """Durably bind a returned admission without ever taking over a replaced claim."""
     from hermes_cli import kanban_db as kb
     if (any(not isinstance(v, str) or not v for v in (session_id, request_id, admission_id,
@@ -358,7 +358,7 @@ def _bind_owner_admission(conn, params, session_id, request_id, admission_id):
         raise RuntimeStoreError('unknown_execution')
     with kb.write_txn(conn):
         task = kb.get_task(conn, params['task_id'])
-        run = conn.execute('SELECT claim_lock FROM task_runs WHERE task_id=? AND id=?',
+        run = conn.execute('SELECT claim_lock,status,outcome FROM task_runs WHERE task_id=? AND id=?',
                            (params['task_id'], params['run_id'])).fetchone()
         if task is None or run is None or run['claim_lock'] != params['claim_lock']:
             raise RuntimeStoreError('unknown_execution')
@@ -379,8 +379,18 @@ def _bind_owner_admission(conn, params, session_id, request_id, admission_id):
         # An exact existing receipt is read-only even after this Run ended or was superseded.
         if bindings:
             return
-        if not (task.status == 'running' and task.current_run_id == params['run_id']
-                and task.claim_lock == params['claim_lock']):
+        live = (task.status == 'running' and task.current_run_id == params['run_id']
+                and task.claim_lock == params['claim_lock'])
+        settled = (task.status, run['status'], run['outcome']) in {
+            ('done', 'done', 'completed'), ('review', 'review', 'review_requested'),
+            ('blocked', 'blocked', 'blocked'), ('scheduled', 'scheduled', 'scheduled'),
+            ('ready', 'ready', 'changes_requested'),
+        }
+        completed = (allow_completed_ordinary and params.get('execution_grant') is None
+                     and task.current_run_id is None and settled
+                     and conn.execute('SELECT max(id) FROM task_runs WHERE task_id=?',
+                                      (task.id,)).fetchone()[0] == params['run_id'])
+        if not (live or completed):
             raise RuntimeStoreError('unknown_execution')
         kb._append_event(conn, task.id, 'owner_admission_bound', expected, run_id=params['run_id'])
 
@@ -507,11 +517,11 @@ async def run_task(connection, params):
         # submitting again would run the normal live-claim guard after the Run
         # is terminal and, more importantly, is unnecessary new work.
         receipt = _committed_admission_receipt(authority, committed, payload)
-    if wave2 or params.get('execution_grant') is not None:
-        def bind_admission():
-            with connect_closing(Path(context['db'])) as conn:
-                _bind_owner_admission(conn, params, ref.session_id, request_id, receipt.admission_id)
-        await tracked_write(authority, bind_admission)
+    def bind_admission():
+        with connect_closing(Path(context['db'])) as conn:
+            _bind_owner_admission(conn, params, ref.session_id, request_id, receipt.admission_id,
+                                  allow_completed_ordinary=not wave2 and params.get('execution_grant') is None)
+    await tracked_write(authority, bind_admission)
     return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
 
 

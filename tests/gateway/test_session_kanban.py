@@ -1195,7 +1195,8 @@ async def test_finish_readback_uses_bound_owner_receipt_without_gateway(tmp_path
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
     monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
     monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda profile: str(reviewer_home if profile == 'reviewer' else tmp_path))
-    endpoint = SimpleNamespace(profile_id=str(reviewer_home), instance_id='owner', api_origin='http://127.0.0.1:12345')
+    endpoint = SimpleNamespace(profile_id=str(reviewer_home), instance_id='owner',
+                               api_origin='http://127.0.0.1:12345', capabilities=frozenset())
     monkeypatch.setattr('hermes_cli.gateway_runtime.discover_gateway_endpoint', lambda _: SimpleNamespace(state='ready', endpoint=endpoint))
     kb.create_board('owned')
     with closing(connect(board='owned')) as conn, SessionDB(reviewer_home / 'state.db') as db:
@@ -1281,7 +1282,7 @@ async def test_finish_readback_uses_bound_owner_receipt_without_gateway(tmp_path
 
 
 @pytest.mark.parametrize('case', ['ordinary', 'bad_contract', 'bad_marker', 'valid_wave2'])
-def test_non_wave2_fast_completion_does_not_bind_but_bad_stage3_fails_closed(tmp_path, monkeypatch, case):
+def test_fast_ordinary_completion_binds_and_bad_stage3_fails_closed(tmp_path, monkeypatch, case):
     import asyncio
     from contextlib import closing
     from hermes_cli import kanban_db as kb
@@ -1317,10 +1318,6 @@ def test_non_wave2_fast_completion_does_not_bind_but_bad_stage3_fails_closed(tmp
     monkeypatch.setattr('gateway.session_local.create_local_session', lambda *a, **k: SimpleNamespace(
         session_id='owner-session', profile_id=str(tmp_path)))
     monkeypatch.setattr('gateway.session_kanban.asdict', lambda _: {'admission_id': 'admission'})
-    def forbidden_bind(*args, **kwargs):
-        raise AssertionError('ordinary task must not use Wave 2 binding')
-    if case == 'ordinary':
-        monkeypatch.setattr('gateway.session_kanban._bind_owner_admission', forbidden_bind)
     calls = []
     async def submit(actor, submission):
         calls.append('submit')
@@ -1346,7 +1343,7 @@ def test_non_wave2_fast_completion_does_not_bind_but_bad_stage3_fails_closed(tmp
         result = asyncio.run(run_task(connection, params))
         assert result['receipt']['admission_id'] == 'admission'
         assert calls == ['resume', 'submit']
-        if case == 'valid_wave2':
+        if case in {'ordinary', 'valid_wave2'}:
             with closing(connect(board='owned')) as conn:
                 assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='owner_admission_bound'", (task_id,)).fetchone()[0] == 1
                 marker = json.loads(conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='owner_admitted'", (task_id,)).fetchone()[0])
@@ -1368,7 +1365,8 @@ async def test_finish_readback_rejects_same_task_and_run_ids_on_foreign_board(tm
     monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda _: str(tmp_path))
     monkeypatch.setattr(kb, '_new_task_id', lambda: 't_deadbeef')
     (tmp_path / 'state.db').touch()
-    endpoint = SimpleNamespace(profile_id=str(tmp_path), instance_id='owner', api_origin='http://127.0.0.1:12345')
+    endpoint = SimpleNamespace(profile_id=str(tmp_path), instance_id='owner',
+                               api_origin='http://127.0.0.1:12345', capabilities=frozenset())
     monkeypatch.setattr('hermes_cli.gateway_runtime.discover_gateway_endpoint', lambda _: SimpleNamespace(state='ready', endpoint=endpoint))
     calls = []
     class Client:

@@ -489,7 +489,7 @@ def event_gc_sql():
         "('created', 'decomposed', 'workspace_bound', 'ai_colleague_inert_creation_consumed', 'task_execution_grant_issued', "
         "'task_execution_grant_consumed', 'task_execution_grant_terminal') "
         "AND task_id IN (SELECT id FROM tasks WHERE status IN ('done', 'archived')) "
-        "AND (kind NOT IN ('owner_admitted', 'owner_admission_bound', 'wave2_publication_intent', 'wave2_publication_attempt', 'wave2_handoff', 'wave2_verdict') "
+        "AND (kind NOT IN ('owner_admitted', 'owner_admission_bound', 'wave2_publication_intent', 'wave2_publication_attempt', 'wave2_push_recovered', 'wave2_publication_recovered', 'wave2_handoff', 'wave2_verdict') "
         "OR task_id NOT IN (SELECT id FROM tasks WHERE created_by='ai-colleague-stage3' UNION "
         "SELECT task_id FROM task_events WHERE kind='created' AND CASE WHEN json_valid(payload) "
         "THEN json_extract(payload, '$.publication_protocol')='wave2_v1' ELSE 0 END))"

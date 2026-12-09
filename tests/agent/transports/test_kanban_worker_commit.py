@@ -351,6 +351,10 @@ def test_publishes_one_draft_and_hands_off(fake_publication):
     assert call(['file.txt'])['status'] == 'COMMITTED'
     args = _publication_args(workspace)
     assert json.loads(publication_intent(**args))['status'] == 'INTENT_RECORDED'
+    (workspace/'file.txt').write_text('after intent\n')
+    assert 'error' in call(['file.txt'])
+    assert git(workspace, 'rev-parse', 'HEAD') == args['head']
+    git(workspace, 'checkout', '--', 'file.txt')
     result = json.loads(publication_intent(**args, attempt=True))
     assert result == {'status':'PUBLISHED', 'published_pr':'https://github.com/fixture/repo/pull/1',
                       'head_sha':args['head']}
@@ -547,6 +551,10 @@ def test_lost_create_response_is_unknown_and_never_retried(fake_publication, tmp
     monkeypatch.setenv('HERMES_KANBAN_TASK', task.id)
     monkeypatch.setenv('HERMES_KANBAN_RUN_ID', str(recovery.current_run_id))
     monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', recovery.claim_lock)
+    (workspace/'file.txt').write_text('before recovery\n')
+    assert 'error' in call(['file.txt'])
+    assert git(workspace, 'rev-parse', 'HEAD') == args['head']
+    git(workspace, 'checkout', '--', 'file.txt')
     monkeypatch.setattr(publisher, '_push_exact', lambda *args: pytest.fail('recovery repeated push'))
     monkeypatch.setattr(publisher, '_create_draft', lambda *args: pytest.fail('recovery repeated PR creation'))
     recovered = json.loads(publication_intent(**args, attempt=True))

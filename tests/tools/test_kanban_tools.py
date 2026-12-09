@@ -647,6 +647,21 @@ def test_heartbeat_extends_claim_expires(worker_env):
     )
 
 
+def test_heartbeat_without_run_does_not_extend_claim(monkeypatch, worker_env):
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    with kbc.connect_closing() as conn:
+        task = conn.execute('SELECT claim_lock FROM tasks WHERE id=?', (worker_env,)).fetchone()
+        conn.execute('UPDATE tasks SET claim_expires=1 WHERE id=?', (worker_env,))
+        conn.commit()
+    monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', task['claim_lock'])
+    monkeypatch.delenv('HERMES_KANBAN_RUN_ID', raising=False)
+    assert 'error' in json.loads(kt._handle_heartbeat({'note': 'missing run'}))
+    with kbc.connect_closing() as conn:
+        assert conn.execute('SELECT claim_expires FROM tasks WHERE id=?', (worker_env,)).fetchone()[0] == 1
+
+
 def _expire_claim(conn, tid):
     conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
     conn.commit()

@@ -348,7 +348,7 @@ class CodexAppServerSession:
                         WORKER_CODEX_BIN_ENV: self._codex_bin,
                         WORKER_POLICY_ENV: json.dumps(worker_filesystem_permissions(self._cwd, self._codex_bin),
                                                       sort_keys=True, separators=(",", ":"))}
-        for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+        for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
             if key in os.environ:
                 expected_env[key] = os.environ[key]
         if os.environ.get("HERMES_HOME"):

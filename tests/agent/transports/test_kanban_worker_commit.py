@@ -493,8 +493,10 @@ def test_unavailable_profile_credentials_fail_before_push(fake_publication, tmp_
 
 
 @pytest.mark.platforms('macos')
-def test_lost_create_response_is_unknown_and_never_retried(fake_publication, tmp_path):
+def test_lost_create_response_is_unknown_and_never_retried(fake_publication, tmp_path, monkeypatch, capsys):
+    import argparse
     from agent.transports.kanban_publication_mcp import publication_intent
+    from hermes_cli import kanban as cli
 
     workspace, task, _, state, count, lost = fake_publication
     (workspace/'file.txt').write_text('publish candidate\n')
@@ -511,6 +513,33 @@ def test_lost_create_response_is_unknown_and_never_retried(fake_publication, tmp
     with kbc.connect_closing() as conn:
         assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='wave2_publication_attempt'",
                             (task.id,)).fetchone()[0] == 1
+    for name in ('HERMES_KANBAN_TASK', 'HERMES_KANBAN_RUN_ID', 'HERMES_KANBAN_CLAIM_LOCK'):
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(cli, '_publication_recovery_grant', lambda path: None)
+    parser = argparse.ArgumentParser()
+    cli.build_parser(parser.add_subparsers(dest='top'))
+    argv = ['kanban', 'publication-intent', task.id, '--repo', args['repo'], '--base', args['base'],
+            '--branch', args['branch'], '--head', args['head'], '--reconcile']
+    assert cli.kanban_command(parser.parse_args(argv)) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt['status'] == 'MATCHED_READ_ONLY' and receipt['pr_url'] == 'https://github.com/fixture/repo/pull/1'
+    assert count.read_text() == '1'
+    wrong = argv.copy(); wrong[wrong.index('--head') + 1] = 'a' * 40
+    assert cli.kanban_command(parser.parse_args(wrong)) == 1
+    from hermes_cli import kanban_pr_acceptance as acceptance
+    api = acceptance._api
+    def ambiguous(endpoint, **kwargs):
+        result = api(endpoint, **kwargs)
+        return [result[0] * 2] if '/pulls?' in endpoint else result
+    monkeypatch.setattr(acceptance, '_api', ambiguous)
+    assert cli.kanban_command(parser.parse_args(argv)) == 1
+    monkeypatch.setattr(acceptance, '_api', api)
+    from hermes_cli.profiles import create_profile
+    create_profile('reviewer', no_alias=True)
+    with kbc.connect_closing() as conn:
+        assert kb.request_review(conn, task.id, reviewer='reviewer', expected_run_id=task.current_run_id,
+            expected_claim_lock=task.claim_lock,
+            metadata={'published_pr':receipt['pr_url'], 'head_sha':args['head']})
 
 
 @pytest.mark.platforms('macos')

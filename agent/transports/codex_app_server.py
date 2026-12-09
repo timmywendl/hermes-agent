@@ -126,7 +126,12 @@ def worker_filesystem_permissions(cwd: str, codex_bin: str = "codex") -> dict[st
         for name in ("hosts.yml", "config.yml"):
             _require_unlinked_credential_file(gh_dir / name)
         hidden.add(gh_dir)
-    if any(workspace.is_relative_to(path) or path.is_relative_to(workspace) for path in hidden):
+    root = os.environ.get("HERMES_KANBAN_WORKSPACES_ROOT", "")
+    task_id = os.environ.get("HERMES_KANBAN_TASK", "")
+    scratch = bool(root and task_id and Path(task_id).name == task_id
+                   and workspace == (Path(root).resolve() / task_id))
+    if any((workspace.is_relative_to(path) and not (scratch and path in {profile, board.parent}))
+           or path.is_relative_to(workspace) for path in hidden):
         raise ValueError("worker workspace overlaps a protected profile or Board path")
     permissions = {**{str(path): "deny" for path in sorted(hidden)}, str(workspace): "write"}
     from hermes_platform.host.facts import os_family
@@ -221,7 +226,7 @@ class CodexAppServerClient:
             ]
             if os.environ.get("HERMES_HOME"):
                 cmd += ["-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.HERMES_HOME={json.dumps(os.environ["HERMES_HOME"])}']
-            for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+            for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
                 if key in os.environ:
                     cmd += ["-c", f"mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{key}={json.dumps(os.environ[key])}"]
             cmd += ["-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{DELEGATED_CHILD_ENV_MARKER}=""']

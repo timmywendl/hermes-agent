@@ -337,6 +337,57 @@ def test_worker_rejects_missing_lifecycle_tool(tmp_path, missing):
 
 
 @pytest.mark.platforms('posix')
+def test_real_scratch_worker_can_write_without_board_access(tmp_path, monkeypatch):
+    """Default scratch paths remain usable inside the protected profile."""
+    import shlex
+    from tests.fakes.providers.catalog_fake import CatalogFake
+
+    codex = shutil.which('codex')
+    if not codex:
+        pytest.skip('real Codex app-server is unavailable')
+    home, config = tmp_path/'home', tmp_path/'codex'
+    home.mkdir(); config.mkdir()
+    board, root = home/'kanban.db', home/'kanban'/'workspaces'
+    monkeypatch.setenv('HOME', str(home)); monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(board)); monkeypatch.setenv('HERMES_KANBAN_BOARD', 'default')
+    monkeypatch.setenv('HERMES_KANBAN_WORKSPACES_ROOT', str(root))
+    monkeypatch.setattr(dispatch, 'BOARD_EXECUTION_ENABLED', True)
+    kb.init_db()
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title='scratch fixture', assignee='default')
+        task = kb.claim_task(conn, task_id, claimer='scratch-fixture')
+    workspace = root/task_id
+    workspace.mkdir(parents=True)
+    monkeypatch.setenv('HERMES_KANBAN_TASK', task_id)
+    monkeypatch.setenv('HERMES_KANBAN_RUN_ID', str(task.current_run_id))
+    monkeypatch.setenv('HERMES_KANBAN_CLAIM_LOCK', task.claim_lock)
+    script = ("import pathlib; pathlib.Path('created').write_text('ok'); "
+              f"exec(\"try:\\n pathlib.Path({str(board)!r}).read_bytes()\\n print('BOARD_READ')"
+              "\\nexcept PermissionError:\\n print('BOARD_DENIED')\")")
+    command = '/usr/bin/python3 -c ' + shlex.quote(script)
+    with CatalogFake(tool_name='exec_command', tool_args={'cmd':command, 'login':False},
+                     routes={'/v1/responses':'responses'}) as fake:
+        for key, value in fake.proxy_env().items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setenv('FIXTURE_API_KEY', 'local-test-only')
+        (config/'config.toml').write_text(
+            'model_provider="fixture"\nmodel="fixture"\napproval_policy="never"\n'
+            '[model_providers.fixture]\nname="fixture"\nbase_url="'+fake.origin+'/v1"\n'
+            'wire_api="responses"\nenv_key="FIXTURE_API_KEY"\n')
+        session = CodexAppServerSession(cwd=str(workspace), codex_bin=codex, codex_home=str(config),
+                                        model='fixture', model_provider='fixture')
+        try:
+            result = session.run_turn('Run the fixture.', turn_timeout=30)
+            outputs = [item.get('output', '') for request in fake.inference()
+                       for item in request.body.get('input', []) if item.get('type') == 'function_call_output']
+            assert result.error is None, result
+            assert (workspace/'created').read_text() == 'ok', outputs
+            assert any('BOARD_DENIED' in str(output) for output in outputs), outputs
+        finally:
+            session.close()
+
+
+@pytest.mark.platforms('posix')
 def test_real_worker_turn_keeps_board_outside_shell_writes(tmp_path, monkeypatch):
     """A deterministic provider drives the real model-turn shell, without outside egress."""
     import shlex

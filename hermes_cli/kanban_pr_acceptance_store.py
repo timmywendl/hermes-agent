@@ -151,6 +151,39 @@ def _authorized_publication_target(conn, task_id):
     return target
 
 
+def ordinary_publication_recovery_snapshot(conn, task_id):
+    """Read a non-Grant Task's unique spent creation attempt without adopting it."""
+    import re
+    from hermes_cli.kanban_execution_grant import ISSUED_EVENT
+
+    if conn.in_transaction or conn.execute('SELECT 1 FROM task_events WHERE task_id=? AND kind=?',
+                                           (task_id, ISSUED_EVENT)).fetchone():
+        return None
+    version = conn.execute('PRAGMA data_version').fetchone()[0]
+    target = _authorized_publication_target(conn, task_id)
+    created = _wave2_event(conn, task_id, 'created')
+    if not created or created[1].get('creator_task_id') is not None:
+        return None
+    rows = conn.execute("SELECT id,run_id FROM task_events WHERE task_id=? AND kind='wave2_publication_attempt'",
+                        (task_id,)).fetchall()
+    if not target or len(rows) != 1:
+        return None
+    attempt = _wave2_event(conn, task_id, 'wave2_publication_attempt')
+    run_id = rows[0][1]
+    intents = conn.execute("SELECT id FROM task_events WHERE task_id=? AND run_id=? AND kind='wave2_publication_intent'",
+                           (task_id, run_id)).fetchall()
+    intent = _wave2_event(conn, task_id, 'wave2_publication_intent', run_id)
+    run = conn.execute('SELECT profile FROM task_runs WHERE task_id=? AND id=?', (task_id, run_id)).fetchone()
+    task = conn.execute('SELECT completion_contract FROM tasks WHERE id=?', (task_id,)).fetchone()
+    if (not attempt or not intent or len(intents) != 1 or intent[0] >= attempt[0]
+            or attempt[1] != intent[1] or not run or not run[0] or attempt[1].get('implementer') != run[0]
+            or any(attempt[1].get(k) != v for k, v in target.items())
+            or not re.fullmatch(r'[0-9a-f]{40}', str(attempt[1].get('head') or ''))
+            or not task or version != conn.execute('PRAGMA data_version').fetchone()[0]):
+        return None
+    return version, run_id, target, attempt[1]['head'], run[0], task[0], intent[0], attempt[0]
+
+
 def publication_recovery_snapshot(conn, task_id, grant):
     """Read the original spent attempt, without giving a later Run its authority."""
     import hashlib

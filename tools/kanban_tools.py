@@ -955,6 +955,7 @@ def _handle_heartbeat(args: dict, **kw) -> str:
         # claimer covers locally-driven workers that bypassed the dispatcher.
         lock = _own_task_env(tid, "HERMES_KANBAN_CLAIM_LOCK")
         run_id = _worker_run_id(tid)
+        _check(not lock or run_id is not None, f"could not heartbeat {tid} (worker run is missing)")
         claimed = kb.heartbeat_claim(conn, tid, claimer=lock, expected_run_id=run_id if lock else None)
         _check(claimed, f"could not heartbeat {tid} (worker claim is no longer current)")
         ok = kbd.heartbeat_worker(
